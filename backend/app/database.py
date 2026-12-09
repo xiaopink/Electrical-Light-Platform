@@ -1,0 +1,142 @@
+"""SQLite 存储层：模块元数据 + 版本 + 更新日志。"""
+import sqlite3, os, json, threading
+from datetime import datetime
+
+DB_PATH = os.path.join(os.path.dirname(__file__), '..', 'data', 'platform.db')
+_lock = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS modules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,            -- 模块名称（H1 大章）
+    category TEXT,                        -- 分类
+    file TEXT,                            -- 模块文件（.docx）
+    size_kb REAL,                         -- 大小 KB
+    words INTEGER,                        -- 字数
+    images INTEGER,                       -- 图片数
+    tables INTEGER,                       -- 表格数
+    keeper TEXT DEFAULT '',               -- 维护人
+    updated_at TEXT,                      -- 更新日期
+    summary TEXT DEFAULT '',              -- 概要
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    module_id INTEGER NOT NULL REFERENCES modules(id),
+    version TEXT NOT NULL,                -- 版本号
+    updated_at TEXT NOT NULL,             -- 更新时间
+    keeper TEXT DEFAULT '',
+    log TEXT DEFAULT '',                 -- 更新日志
+    file TEXT DEFAULT ''                 -- 该版本对应的模块文件
+);
+CREATE TABLE IF NOT EXISTS change_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    module_id INTEGER,
+    action TEXT NOT NULL,                 -- create / update
+    detail TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+"""
+
+def get_conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_conn()
+    conn.executescript(SCHEMA)
+    conn.commit(); conn.close()
+
+def now():
+    return datetime.now().strftime('%Y-%m-%d %H:%M')
+
+def upsert_module(rec):
+    """从 manifest 记录入库；存在则更新元数据，不存在则新建并写初始版本。"""
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT id FROM modules WHERE name=?', (rec['name'],)).fetchone()
+            if row:
+                conn.execute('''UPDATE modules SET category=?, file=?, size_kb=?, words=?,
+                                images=?, tables=?, keeper=?, updated_at=?, summary=?
+                                WHERE id=?''',
+                             (rec.get('category',''), rec.get('file',''), rec.get('size_kb',0),
+                              rec.get('words',0), rec.get('images',0), rec.get('tables',0),
+                              rec.get('keeper',''), rec.get('updated_at',''), rec.get('summary',''),
+                              row['id']))
+                mid = row['id']
+            else:
+                cur = conn.execute('''INSERT INTO modules(name, category, file, size_kb, words, images,
+                                    tables, keeper, updated_at, summary, created_at)
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                                  (rec['name'], rec.get('category',''), rec.get('file',''),
+                                   rec.get('size_kb',0), rec.get('words',0), rec.get('images',0),
+                                   rec.get('tables',0), rec.get('keeper',''), rec.get('updated_at',''),
+                                   rec.get('summary',''), now()))
+                mid = cur.lastrowid
+                conn.execute('''INSERT INTO versions(module_id, version, updated_at, keeper, log, file)
+                               VALUES (?,?,?,?,?,?)''',
+                             (mid, 'v1', rec.get('updated_at',''), rec.get('keeper',''),
+                              rec.get('log','初始入库'), rec.get('file','')))
+                conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
+                             (mid, 'create', f"模块 <{rec['name']}> 初始入库", now()))
+            conn.commit()
+            return mid
+        finally:
+            conn.close()
+
+def seed_from_manifest(manifest_path):
+    """从 manifest.json 批量入库（幂等）。"""
+    data = json.load(open(manifest_path, encoding='utf-8'))
+    mids = []
+    for x in data:
+        mid = upsert_module({
+            'name': x.get('模块名称'), 'category': x.get('分类'), 'file': x.get('文件'),
+            'size_kb': x.get('大小KB', 0), 'words': x.get('字数', 0), 'images': x.get('图片', 0),
+            'tables': x.get('表格', 0), 'keeper': x.get('维护人',''), 'updated_at': x.get('更新日期',''),
+            'summary': x.get('概要',''), 'log': x.get('更新日志',''),
+        })
+        mids.append(mid)
+    return mids
+
+def all_modules():
+    conn = get_conn()
+    rows = conn.execute('SELECT * FROM modules ORDER BY id').fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def module_detail(name):
+    conn = get_conn()
+    row = conn.execute('SELECT * FROM modules WHERE name=?', (name,)).fetchone()
+    if not row:
+        conn.close(); return None
+    vers = conn.execute('SELECT * FROM versions WHERE module_id=? ORDER BY id DESC', (row['id'],)).fetchall()
+    logs = conn.execute('SELECT * FROM change_logs WHERE module_id=? ORDER BY id DESC LIMIT 50', (row['id'],)).fetchall()
+    conn.close()
+    return {'module': dict(row), 'versions': [dict(v) for v in vers], 'logs': [dict(l) for l in logs]}
+
+def add_version(name, version, keeper, log, file=''):
+    """新增一个版本 + 写入更新日志，并同步模块维护人/更新日期。"""
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT id FROM modules WHERE name=?', (name,)).fetchone()
+            if not row:
+                conn.close(); raise KeyError(name)
+            conn.execute('INSERT INTO versions(module_id, version, updated_at, keeper, log, file) VALUES (?,?,?,?,?,?)',
+                         (row['id'], version, now(), keeper, log, file))
+            if keeper:
+                conn.execute('UPDATE modules SET keeper=?, updated_at=? WHERE id=?', (keeper, now(), row['id']))
+            conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
+                         (row['id'], 'update', f"{keeper} 提交 {version}: {log}", now()))
+            conn.commit()
+            return row['id']
+        finally:
+            conn.close()
+
+if __name__ == '__main__':
+    init_db()
+    n = seed_from_manifest(os.path.join(os.path.dirname(__file__), '..', '..', '模块库_demo', 'manifest.json'))
+    print(f'已入库模块: {len(n)} -> {DB_PATH}')

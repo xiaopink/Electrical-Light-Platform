@@ -1,0 +1,18 @@
+# 依赖 / 缓存 / 构建
+.venv/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.DS_Store
+
+# 数据 / 大体积二进制（docx 等内容型素材不入库，GitHub 上只管理代码与配置）
+模块库_demo/*.docx
+模板自带/
+outputs/
+backend/data/*.db
+backend/data/jobs.json
+
+# 随机
+*.log
+data/

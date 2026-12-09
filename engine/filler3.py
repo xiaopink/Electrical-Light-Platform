@@ -1,0 +1,374 @@
+"""填充引擎 v4：子树感知的章节同步 + 差异覆盖&批注(模块内容优先)。
+- 空章/空块回填 : 用模块内容填充 + 批注(仅 config['回填并批注'])
+- 差异覆盖并批注: 同标题非空块正文与模块不一致 -> 模块内容覆盖 + 批注(仅 config['差异覆盖并批注'])
+- 对象更替并批注: 重复名块名单(主要人员简历表-X)以模块名单为准 -> 更替 + 批注(仅 config['对象更替并批注'])
+- 包含式升级   : 模块正文包含模板正文且更长 -> 升级(不批注)
+- block_sync   : 模块独有同层块补入(不批注)
+- preserve     : 完全保留模板
+"""
+import os, zipfile, copy, difflib, datetime
+from lxml import etree
+from docx import Document
+from docx.oxml.ns import qn
+from .core import build_section_tree, walk_elements, el_text, el_drawings, el_picts
+from .matcher import normalize_title, load_module_manifest
+
+W=qn
+R_NS='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+CT_ROOT='{http://schemas.openxmlformats.org/package/2006/content-types}'
+
+def _pkg(path):
+    zf=zipfile.ZipFile(path); return {n:zf.read(n) for n in zf.namelist() if not n.endswith('/')}
+def _tree(b):
+    if isinstance(b,str): b=b.encode('utf-8')
+    return etree.fromstring(b)
+def _xml(b): return etree.tostring(b, xml_declaration=True, encoding='UTF-8', standalone=True)
+
+def subtree_stats(node):
+    chars=imgs=tbls=tabletext=0
+    def rec(n):
+        nonlocal chars,imgs,tbls,tabletext
+        for e in n['body']:
+            if e.tag==W('w:p'): chars+=len(el_text(e))
+            imgs+=el_drawings(e)+el_picts(e)
+            if e.tag==W('w:tbl'):
+                tbls+=1; tabletext+=len(el_text(e))
+        for c in n['children']: rec(c)
+    rec(node); return chars,imgs,tbls,tabletext
+
+def effectively_empty(node):
+    c,i,t,tt=subtree_stats(node)
+    return c==0 and i==0 and tt==0
+
+def body_text(node):
+    return ''.join(el_text(e) for e in node['body'] if e.tag==W('w:p')).strip()
+
+def norm(t): return ''.join(t.split())
+
+def common_prefix_len(a,b):
+    n=0
+    for x,y in zip(a,b):
+        if x!=y: break
+        n+=1
+    return n
+
+class Filler3:
+    def __init__(self, template_path, out_path):
+        self.tpl_path=template_path; self.out_path=out_path
+        self.doc=Document(template_path)
+        self.elems=walk_elements(self.doc)
+        self.root,self.flat=build_section_tree(self.elems)
+        self.parts=_pkg(template_path)
+        self.media={}; self.new_rels=[]; self.nextid=7000
+        self.numroot=_tree(self.parts['word/numbering.xml']) if 'word/numbering.xml' in self.parts else None
+        import json as _json
+        rule_path=os.path.join(os.path.dirname(__file__),'..','config','rules.json')
+        self.rules=_json.load(open(rule_path,encoding='utf-8')) if os.path.exists(rule_path) else {}
+        self.block_sync=set(self.rules.get('block_sync',[]))
+        self.preserve=set(self.rules.get('preserve',[]))
+        self.annotate_fill=set(self.rules.get('回填并批注',[]))
+        self.override_chapters=set(self.rules.get('差异覆盖并批注',[]))
+        self.roster_chapters=set(self.rules.get('对象更替并批注',[]))
+        self.comment_defs=[]; self.next_comment=0
+        self.now_iso=datetime.datetime.now().astimezone().isoformat()
+        self.notes=[]
+        self.override_log=[]
+
+    # ---------- 样式 / 媒体 / 编号 ----------
+    def _style_maps(self, mod_path):
+        zf=zipfile.ZipFile(mod_path)
+        sroot=_tree(zf.read('word/styles.xml'))
+        src={}
+        for st in sroot.findall(W('w:style')):
+            sid=st.get(W('w:styleId')); nm=st.find(W('w:name'))
+            src[sid]=(nm.get(W('w:val')) if nm is not None else '').lower()
+        dstroot=_tree(self.parts['word/styles.xml'])
+        dst={}
+        for st in dstroot.findall(W('w:style')):
+            sid=st.get(W('w:styleId')); nm=st.find(W('w:name'))
+            if nm is not None: dst.setdefault((nm.get(W('w:val')) or '').lower(), sid)
+        return zf,sroot,src,dstroot,dst
+
+    def _remap_styles(self, news, mod_path):
+        zf,sroot,src,dstroot,dst=self._style_maps(mod_path)
+        for e in news:
+            for tag in ('w:pStyle','w:rStyle','w:tblStyle'):
+                for el in e.iter(W(tag)):
+                    old=el.get(W('w:val'))
+                    name=src.get(old)
+                    if not name: continue
+                    if name in dst:
+                        el.set(W('w:val'), dst[name]); continue
+                    st=next((x for x in sroot.findall(W('w:style')) if (x.find(W('w:name')).get(W('w:val')).lower() if x.find(W('w:name')) is not None else '')==name),None)
+                    if st is None: continue
+                    nid=old
+                    while any(x.get(W('w:styleId'))==nid for x in dstroot.findall(W('w:style'))):
+                        nid=nid+'X'
+                    ns=copy.deepcopy(st); ns.set(W('w:styleId'),nid)
+                    dstroot.append(ns); dst[name]=nid
+                    el.set(W('w:val'),nid)
+        self.parts['word/styles.xml']=_xml(dstroot)
+        zf.close()
+
+    def prep(self, mod_path, sub_elems):
+        news=[copy.deepcopy(e) for e in sub_elems]
+        self._remap_styles(news, mod_path)
+        zf=zipfile.ZipFile(mod_path)
+        relroot=_tree(zf.read('word/_rels/document.xml.rels'))
+        relmap={r.get('Id'):(r.get('Type'),r.get('Target')) for r in relroot}
+        for e in news:
+            for x in e.iter():
+                for k,v in list(x.attrib.items()):
+                    if not k.startswith(R_NS): continue
+                    tp,tgt=relmap.get(v,(None,None))
+                    if not tgt or 'http' in tgt: continue
+                    base=('word/'+tgt.lstrip('/')) if not tgt.startswith('word/') else tgt
+                    pn=f'word/media/fillF{self.nextid}_{os.path.basename(base)}'
+                    newrid=f'rFF{self.nextid}'; self.nextid+=1
+                    self.media[pn]=zf.read(base)
+                    self.new_rels.append((newrid, tp, pn.replace('word/','')))
+                    x.attrib[k]=newrid
+        nums=set()
+        for e in news:
+            for np in e.iter(W('w:numPr')):
+                ni=np.find(W('w:numId'))
+                if ni is not None and ni.get(W('w:val')): nums.add(ni.get(W('w:val')))
+        if nums and self.numroot is not None:
+            sroot=_tree(zf.read('word/numbering.xml')) if 'word/numbering.xml' in zf.namelist() else None
+            if sroot is not None:
+                src_nums={n.get(W('w:numId')):n for n in sroot.findall(W('w:num'))}
+                dst_nums={n.get(W('w:numId')) for n in self.numroot.findall(W('w:num'))}
+                dst_abs={a.get(W('w:abstractNumId')) for a in self.numroot.findall(W('w:abstractNum'))}
+                for numid in nums:
+                    n=src_nums.get(numid)
+                    if n is None or numid in dst_nums: continue
+                    abid=n.find(W('w:abstractNumId')).get(W('w:val'))
+                    sa=[a for a in sroot.findall(W('w:abstractNum')) if a.get(W('w:abstractNumId'))==abid]
+                    if not sa: continue
+                    k=0
+                    while str(k) in dst_abs: k+=1
+                    na=copy.deepcopy(sa[0]); na.set(W('w:abstractNumId'),str(k))
+                    kk=0
+                    while str(kk) in dst_nums: kk+=1
+                    nn=copy.deepcopy(n); nn.set(W('w:abstractNumId'),str(kk)); nn.find(W('w:abstractNumId')).set(W('w:abstractNumId'),str(k))
+                    self.numroot.append(na); self.numroot.append(nn); dst_abs.add(str(k)); dst_nums.add(str(kk))
+                    for e in news:
+                        for xp in e.iter(W('w:numPr')):
+                            ni=xp.find(W('w:numId'))
+                            if ni is not None and ni.get(W('w:val'))==numid: ni.set(W('w:val'),str(kk))
+        zf.close()
+        return news
+
+    # ---------- 批注 ----------
+    def _wrap_comment(self, seq, text, tag):
+        paras=[e for e in seq if e.tag==W('w:p')]
+        if not paras: return False
+        cid=str(self.next_comment); self.next_comment+=1
+        self.comment_defs.append({'id':cid,'author':'平台自动回填','date':self.now_iso,'text':text})
+        first=paras[0]
+        pPr=first.find(W('w:pPr'))
+        cs=etree.Element(W('w:commentRangeStart')); cs.set(W('w:id'),cid)
+        if pPr is not None: pPr.addnext(cs)
+        else: first.insert(0,cs)
+        last=paras[-1]
+        ce=etree.Element(W('w:commentRangeEnd')); ce.set(W('w:id'),cid)
+        last.append(ce)
+        r=etree.SubElement(last, W('w:r'))
+        cr=etree.SubElement(r, W('w:commentReference')); cr.set(W('w:id'),cid)
+        self.override_log.append({'章节':tag,'动作':text})
+        return True
+
+    def insert_seq(self, anchor, seq):
+        cur=anchor
+        for e in seq:
+            cur.addnext(e); cur=e
+        return cur
+
+    def collect_block(self, blk):
+        seq=[]
+        def rec(n):
+            seq.append(n['el']); seq.extend(n['body'])
+            for c in n['children']: rec(c)
+        rec(blk); return seq
+
+    def chapter_end_anchor(self, ch):
+        idx=None
+        for i,(lvl,t,e) in enumerate(self.elems):
+            if e is ch['el']: idx=i; break
+        if idx is None: return ch['el']
+        anchor=ch['el']; j=idx+1
+        while j<len(self.elems):
+            lvl,t,e=self.elems[j]
+            if lvl==1: break
+            anchor=e; j+=1
+        return anchor
+
+    def _fill_node_content(self, mod_path, tn, mn, tag, comment_text=None):
+        seq=[]
+        for c in mn['children']: seq.extend(self.collect_block(c))
+        seq.extend(mn['body'])
+        if not seq: return 0
+        news=self.prep(mod_path, seq)
+        for e in list(tn['body']):
+            if e.getparent() is not None: e.getparent().remove(e)
+        for c in list(tn['children']):
+            for ee in self.collect_block(c):
+                if ee.getparent() is not None: ee.getparent().remove(ee)
+        self.insert_seq(tn['el'], news)
+        if comment_text: self._wrap_comment(news, comment_text, tag)
+        return len(news)
+
+    def _override_body(self, mod_path, tn, mn, tag, comment_text):
+        mp=[e for e in mn['body'] if e.tag==W('w:p')]
+        if not mp: return 0
+        news=self.prep(mod_path, mp)
+        for e in list(tn['body']):
+            if e.getparent() is not None: e.getparent().remove(e)
+        self.insert_seq(tn['el'], news)
+        self._wrap_comment(news, comment_text, tag)
+        return len(news)
+
+    # ---------- 递归同步 ----------
+    def _reconcile(self, mod_path, tn, mn, mode, chapter, annotate_override, annotate_roster, parent_tag):
+        tag=' / '.join(filter(None,[parent_tag, tn['title']]))
+        ins=0
+        ttext=body_text(tn); mtext=body_text(mn)
+        if effectively_empty(tn):
+            if not effectively_empty(mn):
+                ctext=None
+                if chapter in self.annotate_fill:
+                    ctext=f"模板中该章节（{chapter}）原为空，已按模块库《{chapter}》最新版回填，请人工复核内容是否适用本项目。"
+                return self._fill_node_content(mod_path, tn, mn, tag, ctext)
+            return 0
+        # 非空节点：正文处理
+        tflat=norm(ttext); mflat=norm(mtext)
+        if mtext and (not ttext or tflat!=mflat):
+            if annotate_override:
+                if ttext and len(ttext)>30 and (mflat not in tflat) and difflib.SequenceMatcher(None,ttext,mtext).ratio()<0.5:
+                    self.notes.append(('保留模板(差异较大,未自动覆盖)', tag, f"模板正文({len(ttext)}字)与模块({len(mtext)}字)差异较大，已保留模板原文，请人工决定。"))
+                else:
+                    ins+=self._override_body(mod_path, tn, mn, tag,
+                        f"差异覆盖：正文由模板版本改为模块库最新版并加批注（章：{chapter}），请人工复核。")
+            elif ttext and (tflat in mflat) and len(mtext)>len(ttext)+10 and len(mn['body'])>=len(tn['body']):
+                # 包含式升级：模块正文包含模板正文且更完整 -> 覆盖（不批注，属于常规升级）
+                mp=[e for e in mn['body'] if e.tag==W('w:p')]
+                news=self.prep(mod_path, mp)
+                for e in list(tn['body']):
+                    if e.getparent() is not None: e.getparent().remove(e)
+                self.insert_seq(tn['el'], news)
+                ins+=len(news)
+        # 子块递归
+        tkids=tn['children']
+        tk=[(normalize_title(c['title']),c) for c in tkids]
+        tmap={k:c for k,c in tk}
+        matched_keys=set()
+        um_m=[]
+        for mk in mn['children']:
+            tm=tmap.get(normalize_title(mk['title']))
+            if tm is not None:
+                matched_keys.add(normalize_title(mk['title']))
+                ins+=self._reconcile(mod_path, tm, mk, mode, chapter, annotate_override, annotate_roster, tag)
+            else:
+                um_m.append(mk)
+        # 对象更替：重复名块名单以模块为准
+        if annotate_roster:
+            for mu in list(um_m):
+                cands=[(common_prefix_len(normalize_title(mu['title']), normalize_title(x['title'])), x) for x in tkids if normalize_title(x['title']) not in matched_keys]
+                cands.sort(key=lambda a:-a[0])
+                if cands and cands[0][0]>=4:
+                    _,best=cands[0]
+                    seq=self.collect_block(mu)
+                    news=self.prep(mod_path, seq)
+                    anchor=best['el']
+                    # 先插后删，anchor 失效前完成插入，保证新块仍是"原位置"
+                    self.insert_seq(anchor, news)
+                    for ee in self.collect_block(best):
+                        if ee.getparent() is not None: ee.getparent().remove(ee)
+                    self._wrap_comment(news, f"对象更替：原“{best['title']}”已替换为模块库最新版“{mu['title']}”（章：{chapter}），请人工确认。", tag)
+                    matched_keys.add(normalize_title(mu['title']))
+                    ins+=len(news)
+                    continue
+                if mode=='block_sync':
+                    seq=self.collect_block(mu)
+                    news=self.prep(mod_path, seq)
+                    self.insert_seq(self.chapter_end_anchor(tn), news)
+                    matched_keys.add(normalize_title(mu['title']))
+                    ins+=len(news)
+        else:
+            for mu in um_m:
+                if mode!='block_sync': continue
+                seq=self.collect_block(mu)
+                news=self.prep(mod_path, seq)
+                self.insert_seq(self.chapter_end_anchor(tn), news)
+                ins+=len(news)
+        return ins
+
+    def run(self, module_dir, only=None):
+        man=load_module_manifest(module_dir)
+        rows=[]
+        for ch in [n for n in self.flat if len(n['path'])==1]:
+            if only and ch['title'] not in only: continue
+            if ch['title'].startswith(('（一）','（二）')) or ch['title']=='技术偏差表': continue
+            mods=[m for m in man if normalize_title(m['模块名称'])==normalize_title(ch['title'])]
+            if not mods: continue
+            mode='block_sync' if ch['title'] in self.block_sync else ('preserve' if ch['title'] in self.preserve else 'tree_sync')
+            mdoc=Document(os.path.join(module_dir,mods[0]['文件']))
+            mroot,mflat=build_section_tree(walk_elements(mdoc))
+            mch=next((n for n in mflat if normalize_title(n['title'])==normalize_title(ch['title'])),None)
+            if not mch: 
+                rows.append((ch['title'],0,0)); continue
+            if mode=='preserve':
+                print(f'  [{ch["title"][:26]:28s}] 保留'); rows.append((ch['title'],0,0)); continue
+            annotate_override = ch['title'] in self.override_chapters
+            annotate_roster   = ch['title'] in self.roster_chapters
+            ins=self._reconcile(os.path.join(module_dir,mods[0]['文件']), ch, mch, mode, ch['title'], annotate_override, annotate_roster, '')
+            rows.append((ch['title'],ins,1))
+            print(f'  [{ch["title"][:26]:28s}] 同步 {ins} 元素')
+        self.save()
+        return rows
+
+    def save(self):
+        rels_name='word/_rels/document.xml.rels'
+        relroot=_tree(self.parts[rels_name])
+        for rid,tp,tgt in self.new_rels:
+            r=etree.SubElement(relroot,'{http://schemas.openxmlformats.org/package/2006/relationships}Relationship')
+            r.set('Id',rid); r.set('Type',tp); r.set('Target',tgt)
+        if self.comment_defs:
+            cm=_tree('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>')
+            for c in self.comment_defs:
+                el=etree.SubElement(cm, W('w:comment'))
+                el.set(W('w:id'),c['id']); el.set(W('w:author'),c['author']); el.set(W('w:date'),c['date']); el.set(W('w:initials'),'P')
+                p=etree.SubElement(el, W('w:p'))
+                r=etree.SubElement(p, W('w:r')); t=etree.SubElement(r, W('w:t'))
+                t.text=c['text']
+            self.parts['word/comments.xml']=_xml(cm)
+            rc=etree.SubElement(relroot,'{http://schemas.openxmlformats.org/package/2006/relationships}Relationship')
+            rc.set('Id','rComments0')
+            rc.set('Type','http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments')
+            rc.set('Target','comments.xml')
+        self.parts[rels_name]=_xml(relroot)
+        ct=_tree(self.parts['[Content_Types].xml'])
+        if 'word/comments.xml' in self.parts:
+            ov=etree.SubElement(ct, CT_ROOT+'Override')
+            ov.set('PartName','/word/comments.xml')
+            ov.set('ContentType','application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml')
+        exts={d.get('Extension','').lower() for d in ct.findall(CT_ROOT+'Default')}
+        for pn in self.media:
+            ext=pn.rsplit('.',1)[-1].lower()
+            if ext and ext not in exts:
+                mime={'png':'image/png','jpeg':'image/jpeg','jpg':'image/jpeg','gif':'image/gif','bmp':'image/bmp','emf':'image/x-emf','wmf':'image/x-wmf'}.get(ext,'application/octet-stream')
+                d=etree.SubElement(ct,CT_ROOT+'Default'); d.set('Extension',ext); d.set('ContentType',mime); exts.add(ext)
+        self.parts['[Content_Types].xml']=_xml(ct)
+        self.parts['word/document.xml']=_xml(self.doc.element.body.getroottree().getroot())
+        for pn,blob in self.media.items(): self.parts[pn]=blob
+        os.makedirs(os.path.dirname(self.out_path),exist_ok=True)
+        with zipfile.ZipFile(self.out_path,'w',zipfile.ZIP_DEFLATED) as out:
+            for n,b in self.parts.items(): out.writestr(n,b)
+        print(f'成稿: {self.out_path} ({os.path.getsize(self.out_path)/1024/1024:.1f}MB) 新媒{len(self.media)} 批注{len(self.comment_defs)}')
+
+if __name__=='__main__':
+    import sys
+    base='/Users/visionwang/iCloud云盘（归档）/Documents/工作管理/投标/电网/测试/样本'
+    tag=sys.argv[1] if len(sys.argv)>1 else '包1'
+    f=Filler3(base+f'/模板解压/技术模板/010-辅助监控平台+{tag}.docx', f'outputs/成稿_{tag}.docx')
+    f.run('./模块库_demo')

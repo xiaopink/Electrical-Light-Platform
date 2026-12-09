@@ -1,0 +1,44 @@
+"""Step1 端到端流水线：模板 -> 空白识别 -> 模块匹配 -> 保格式回填(模块内容优先+批注) -> 整体检查 -> 成稿+报告。"""
+import os, sys, json, argparse
+from docx import Document
+from .core import build_section_tree, walk_elements
+from .matcher import detect_blank_leaves, load_module_manifest, match_modules
+from .filler3 import Filler3
+from .checker import check
+
+def run(template, module_dir, out_dir, tag):
+    os.makedirs(out_dir, exist_ok=True)
+    out_docx=os.path.join(out_dir, f'成稿_{tag}.docx')
+    out_md=os.path.join(out_dir, f'检查报告_{tag}.md')
+    out_json=os.path.join(out_dir, f'检查报告_{tag}.json')
+    rp=os.path.join(os.path.dirname(__file__),'..','config','rules.json')
+    rules=json.load(open(rp,encoding='utf-8')) if os.path.exists(rp) else {}
+    # 1) 解析 + 空白识别 + 匹配（生成回填计划）
+    tdoc=Document(template)
+    blanks=detect_blank_leaves(tdoc)
+    man=load_module_manifest(module_dir)
+    matched,unmatched=match_modules(blanks, man)
+    plan={'template':template,'modules':module_dir,'blank_count':len(blanks),
+          'matched':[{'blank':'/'.join(x['path']),'module':x['module']['模块名称']} for x in matched],
+          'unmatched':['/'.join(x['path']) for x in unmatched]}
+    json.dump(plan,open(os.path.join(out_dir,f'回填计划_{tag}.json'),'w',encoding='utf-8'),ensure_ascii=False,indent=2)
+    # 2) 回填（模块内容优先，差异自动加批注）
+    f=Filler3(template,out_docx)
+    f.run(module_dir)
+    # 3) 检查
+    preserved=rules.get('preserve',[])
+    covered=set(rules.get('差异覆盖并批注',[]))|set(rules.get('对象更替并批注',[]))|set(rules.get('回填并批注',[]))|set(rules.get('preserve',[]))
+    res=check(template,out_docx,out_md,out_json,preserved, overrides=f.override_log, notes=f.notes, covered_chapters=covered)
+    res['批注清单']=f.override_log
+    res['保留事项']=f.notes
+    json.dump(res,open(out_json,'w',encoding='utf-8'),ensure_ascii=False,indent=2)
+    print(f'[{tag}] 成稿: {out_docx}')
+    print(f'[{tag}] 报告: {out_md}  通过={res["通过"]}  批注={len(f.override_log)}')
+    return res
+
+if __name__=='__main__':
+    ap=argparse.ArgumentParser()
+    ap.add_argument('--template',required=True); ap.add_argument('--modules',required=True)
+    ap.add_argument('--out',required=True); ap.add_argument('--tag',required=True)
+    a=ap.parse_args()
+    run(a.template,a.modules,a.out,a.tag)
