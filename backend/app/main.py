@@ -66,14 +66,8 @@ def modules(q: str = '', category: str = '', keeper: str = ''):
         qn = _norm(q)
         scored = []
         for r in rows:
-            # 多字段匹配：名称 / 文件名 / 分类 / 概要 / 维护人
-            score = max(
-                _match_score(qn, _norm(r.get('name', ''))),
-                _match_score(qn, _norm(r.get('file', ''))),
-                _match_score(qn, _norm(r.get('category', ''))),
-                _match_score(qn, _norm(r.get('summary', ''))),
-                _match_score(qn, _norm(r.get('keeper', ''))),
-            )
+            # 只针对「模块名称」检索；支持模糊（漏字/错字/保序子序列）
+            score = _match_score(qn, _norm(r.get('name', '')))
             if score >= 0.6:
                 scored.append((score, r))
         # 按分数降序、同分按 id 升序
