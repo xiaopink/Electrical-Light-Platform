@@ -1,4 +1,5 @@
 """FastAPI 入口：模块库管理接口（Step2）。"""
+import difflib
 import os
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,11 +30,55 @@ class VersionIn(BaseModel):
 def health():
     return {"status": "ok", "modules": len(db.all_modules())}
 
+def _norm(s: str) -> str:
+    """归一化：去空白、去 .docx 后缀、小写（便于比对）。"""
+    s = ''.join(str(s or '').split())
+    if s.lower().endswith('.docx'):
+        s = s[:-5]
+    return s.lower()
+
+
+def _is_subseq(q: str, field: str) -> bool:
+    """q 是否为 field 的保序子序列（允许中间漏字/多字，如 '技术评标准' 命中 '技术评分标准'）。"""
+    it = iter(field)
+    return all(ch in it for ch in q)
+
+
+def _match_score(q: str, field: str) -> float:
+    """单字段匹配分：完全=1.0 / 前缀=0.9 / 连续子串=0.8 / 保序模糊=0.7 / 兜底用相似度降序。"""
+    if not field:
+        return 0.0
+    if q == field:
+        return 1.0
+    if field.startswith(q):
+        return 0.9
+    if q in field:
+        return 0.8
+    if _is_subseq(q, field):
+        return 0.7
+    return difflib.SequenceMatcher(None, q, field).ratio()
+
+
 @app.get("/api/modules")
 def modules(q: str = '', category: str = '', keeper: str = ''):
     rows = db.all_modules()
     if q:
-        rows = [r for r in rows if q in r['name']]
+        qn = _norm(q)
+        scored = []
+        for r in rows:
+            # 多字段匹配：名称 / 文件名 / 分类 / 概要 / 维护人
+            score = max(
+                _match_score(qn, _norm(r.get('name', ''))),
+                _match_score(qn, _norm(r.get('file', ''))),
+                _match_score(qn, _norm(r.get('category', ''))),
+                _match_score(qn, _norm(r.get('summary', ''))),
+                _match_score(qn, _norm(r.get('keeper', ''))),
+            )
+            if score >= 0.6:
+                scored.append((score, r))
+        # 按分数降序、同分按 id 升序
+        scored.sort(key=lambda t: (-t[0], t[1]['id']))
+        rows = [r for _, r in scored]
     if category:
         rows = [r for r in rows if r['category'] == category]
     if keeper:
