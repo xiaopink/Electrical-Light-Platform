@@ -2,6 +2,7 @@
 :root {
   --bg1: #0b1a3a; --bg2: #12275c; --accent: #3b82f6; --accent2: #22d3ee;
   --line: #e3e9f2; --ink: #0f1c33; --ink2: #5b6b85; --ink3: #93a1b8;
+  --topbar-h: 58px;                 /* 吸顶标题栏真实高度，表头吸顶按此偏移 */
 }
 html, body { height: 100%; }
 body {
@@ -56,7 +57,7 @@ main { max-width: 1160px; margin: 26px auto; padding: 0 18px 60px; }
   box-shadow: 0 1px 2px rgba(15,28,51,.05), 0 10px 26px rgba(15,45,110,.08);
 }
 .card h3 { font-size: 15px; color: #14317a; letter-spacing: .5px; }
-.glass-top { position: relative; overflow: hidden; }
+.glass-top { position: relative; overflow: clip; }  /* clip 裁剪圆角/渐变条，但不生成滚动容器，保持表头 sticky 相对视口 */
 .glass-top::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px;
   background: linear-gradient(90deg, #2563eb, #22d3ee); }
 
@@ -94,7 +95,7 @@ th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #eef2f8;
 th {
   background: linear-gradient(180deg, #f4f8fe, #edf3fc); color: #40536f; font-weight: 600;
   white-space: nowrap; font-size: 12.5px; letter-spacing: .5px; }
-thead th { position: sticky; top: 54px; }
+thead th { position: sticky; top: var(--topbar-h); z-index: 5; }
 th:first-child, td:first-child { padding-left: 16px; }
 tr.row { cursor: pointer; transition: background .12s; }
 tr.row:hover { background: #f2f8ff; }

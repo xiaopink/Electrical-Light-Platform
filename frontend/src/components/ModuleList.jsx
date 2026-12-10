@@ -44,7 +44,7 @@ export default function ModuleList({ onSelect }) {
           <span>体积 <b>{(sum.size / 1024).toFixed(1)} MB</b></span>
         </div>
       </div>
-      <div className="card glass-top" style={{ padding: 0, overflow: 'hidden' }}>
+      <div className="card glass-top" style={{ padding: 0 }}>
         <table>
           <thead>
             <tr><th>序号</th><th>模块名称</th><th>分类</th><th>维护人</th><th>更新日期</th><th>字数</th><th>图片</th><th>表格</th><th>大小</th><th>操作</th></tr>
