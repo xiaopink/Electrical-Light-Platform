@@ -156,3 +156,9 @@ def fill_status(job_id: str):
     if not job:
         raise HTTPException(404, f"任务不存在: {job_id}")
     return job
+
+# ---- 单端口托管前端（生产构建 dist），避免前端 dev 进程单独常驻 ----
+from fastapi.staticfiles import StaticFiles
+_DIST = pathlib.Path(ROOT) / 'frontend' / 'dist'
+if _DIST.exists():
+    app.mount('/', StaticFiles(directory=str(_DIST), html=True), name='web')
