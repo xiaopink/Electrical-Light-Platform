@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import app.database as db
 
-app = FastAPI(title="电网标书模块库管理", version="0.4.1")
+app = FastAPI(title="电网标书模块库管理", version="0.4.2")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(

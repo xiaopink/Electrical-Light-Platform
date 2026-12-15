@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { formatFileSize } from '../fileSize'
 
 const API = '/api'
 
@@ -10,16 +11,41 @@ export default function ModuleList({ onSelect }) {
   const [cat, setCat] = useState('')
   const [keeper, setKeeper] = useState('')
 
-  const load = () => {
+  useEffect(() => {
+    let cancelled = false
+    let inFlight = false
     const p = new URLSearchParams()
     if (q) p.set('q', q)
     if (cat) p.set('category', cat)
     if (keeper) p.set('keeper', keeper)
-    fetch(`${API}/modules?${p}`).then(r => r.json()).then(setData)
-  }
-
-  useEffect(() => { load(); fetch(`${API}/modules/categories`).then(r => r.json()).then(setCategories); fetch(`${API}/modules/keepers`).then(r => r.json()).then(setKeepers); }, [])
-  useEffect(() => { const t = setTimeout(load, 300); return () => clearTimeout(t) }, [q, cat, keeper])
+    const load = () => {
+      if (inFlight) return
+      inFlight = true
+      Promise.all([
+        fetch(`${API}/modules?${p}`, { cache: 'no-store' }).then(r => r.json()),
+        fetch(`${API}/modules/categories`, { cache: 'no-store' }).then(r => r.json()),
+        fetch(`${API}/modules/keepers`, { cache: 'no-store' }).then(r => r.json()),
+      ]).then(([moduleData, categoryData, keeperData]) => {
+        if (cancelled) return
+        setData(moduleData)
+        setCategories(categoryData)
+        setKeepers(keeperData)
+      }).catch(() => { /* 保留上次成功同步的数据 */ }).finally(() => { inFlight = false })
+    }
+    const delay = setTimeout(load, q ? 300 : 0)
+    const syncTimer = setInterval(load, 5000)
+    const onFocus = () => load()
+    const onVisibility = () => { if (document.visibilityState === 'visible') load() }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      cancelled = true
+      clearTimeout(delay)
+      clearInterval(syncTimer)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [q, cat, keeper])
 
   const sum = { words: data.items.reduce((a, x) => a + (x.words || 0), 0), images: data.items.reduce((a, x) => a + (x.images || 0), 0), size: data.items.reduce((a, x) => a + (x.size_kb || 0), 0) }
 
@@ -47,7 +73,7 @@ export default function ModuleList({ onSelect }) {
       <div className="card glass-top" style={{ padding: 0 }}>
         <table>
           <thead>
-            <tr><th>序号</th><th>模块名称</th><th>分类</th><th>维护人</th><th>更新日期</th><th>字数</th><th>图片</th><th>表格</th><th>大小</th><th>操作</th></tr>
+            <tr><th>序号</th><th>模块名称</th><th>分类</th><th>维护人</th><th>更新日期</th><th>字数</th><th>图片</th><th>文件容量</th><th>操作</th></tr>
           </thead>
           <tbody>
             {data.items.map((m, i) => (
@@ -59,12 +85,11 @@ export default function ModuleList({ onSelect }) {
                 <td>{m.updated_at}</td>
                 <td>{m.words}</td>
                 <td>{m.images}</td>
-                <td>{m.tables}</td>
-                <td>{(m.size_kb / 1024).toFixed(1)}MB</td>
+                <td className="no-break">{formatFileSize(m.size_kb)}</td>
                 <td><button className="icon-btn" title="更新模块 / 查看详情" onClick={e => { e.stopPropagation(); onSelect(m.name) }}>✎ 更新</button></td>
               </tr>
             ))}
-            {data.items.length === 0 && <tr><td colSpan={10} className="muted" style={{ textAlign: 'center', padding: 20 }}>无匹配模块</td></tr>}
+            {data.items.length === 0 && <tr><td colSpan={9} className="muted" style={{ textAlign: 'center', padding: 20 }}>无匹配模块</td></tr>}
           </tbody>
         </table>
       </div>
