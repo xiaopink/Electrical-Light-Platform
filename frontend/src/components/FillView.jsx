@@ -2,18 +2,34 @@ import { useEffect, useRef, useState } from 'react'
 
 const API = '/api'
 const STATE_LABEL = { queued: '排队中', running: '运行中', done: '已完成', error: '失败', cancelled: '已取消' }
+const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
+
+const pad2 = n => String(n).padStart(2, '0')
+const dateKey = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+const fileName = p => String(p || '').split(/[\\/]/).pop()
+const splitAction = text => {
+  const value = String(text || '')
+  const idx = value.indexOf('：')
+  return idx > 0 && idx <= 8 ? [value.slice(0, idx), value.slice(idx + 1)] : ['自动改动', value]
+}
 
 export default function FillView() {
   const [dir, setDir] = useState('')
   const [tpls, setTpls] = useState({ dir: '', exists: false, items: [] })
   const [selected, setSelected] = useState([])
-  const [moduleDir, setModuleDir] = useState('模块库_demo')
-  const [tag, setTag] = useState('')
+  const [modules, setModules] = useState([])
+  const [selectedModules, setSelectedModules] = useState([])
   const [msg, setMsg] = useState('')
   const [job, setJob] = useState(null)
   const [history, setHistory] = useState([])
   const [locked, setLocked] = useState(false)
   const [scanMsg, setScanMsg] = useState('')
+  const [viewMonth, setViewMonth] = useState(() => {
+    const d = new Date()
+    return new Date(d.getFullYear(), d.getMonth(), 1)
+  })
+  const [selectedDate, setSelectedDate] = useState(() => dateKey(new Date()))
+  const [todayKey, setTodayKey] = useState(() => dateKey(new Date()))
   const timer = useRef(null)
   const lastRunning = useRef(null)
 
@@ -55,6 +71,14 @@ export default function FillView() {
         startPolling()
       }
     })
+    fetch(`${API}/modules`)
+      .then(r => r.json())
+      .then(d => {
+        const items = d.items || []
+        setModules(items)
+        setSelectedModules(items.map(m => m.name))
+      })
+      .catch(() => setMsg('模块列表加载失败'))
     return () => stopPolling()
   }, [])
 
@@ -72,22 +96,21 @@ export default function FillView() {
     localStorage.setItem('tpl_dir', j.dir)
   }
 
-  const toggle = full => setSelected(prev => prev.includes(full) ? prev.filter(x => x !== full) : [...prev, full])
+  const toggle = (value, setter) => setter(prev => prev.includes(value) ? prev.filter(x => x !== value) : [...prev, value])
 
   const start = async () => {
     if (!selected.length) { setMsg('请先扫描并选择模板'); return }
-    if (selected.length === 1 && !tag.trim()) { setMsg('请填写包名（tag）'); return }
+    if (!selectedModules.length) { setMsg('请至少勾选一个回填模块'); return }
     setMsg('')
     try {
-      const single = selected.length === 1
-      const url = single ? `${API}/fill` : `${API}/fill/batch`
-      const body = single
-        ? { template: selected[0], module_dir: moduleDir, out_dir: 'outputs', tag: tag.trim() }
-        : { templates: selected, module_dir: moduleDir, out_dir: 'outputs' }
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      const r = await fetch(`${API}/fill/batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templates: selected, modules: selectedModules, out_dir: 'outputs' }),
+      })
       const j = await r.json()
       if (!r.ok) { setMsg('启动失败：' + (j.detail || JSON.stringify(j))); return }
-      const first = j.id ? j : (j.jobs && j.jobs[0])
+      const first = j.jobs && j.jobs[0]
       if (first) setJob(first)
       setHistory(await fetchHistory())
       startPolling()
@@ -110,8 +133,66 @@ export default function FillView() {
     } catch (e) { setMsg('取消失败：' + e.message) }
   }
 
+  const deleteJob = async id => {
+    const target = history.find(h => h.id === id)
+    if (!window.confirm(`确定删除“${target?.tag || id}”的历史记录吗？\n只删除任务信息，不删除已生成的成稿和检查报告。`)) return
+    try {
+      const r = await fetch(`${API}/fill/${id}`, { method: 'DELETE' })
+      if (!r.ok) {
+        const e = await r.json().catch(() => ({}))
+        setMsg('删除失败：' + (e.detail || r.status))
+        return
+      }
+      const list = await fetchHistory()
+      setHistory(list)
+      setJob(prev => (prev && prev.id === id ? null : prev))
+    } catch (e) { setMsg('删除失败：' + e.message) }
+  }
+
+  const goMonth = delta => {
+    const target = new Date(viewMonth.getFullYear(), viewMonth.getMonth() + delta, 1)
+    const today = new Date()
+    setViewMonth(target)
+    setSelectedDate(target.getFullYear() === today.getFullYear() && target.getMonth() === today.getMonth()
+      ? dateKey(today)
+      : dateKey(target))
+  }
+
+  const goToday = () => {
+    const today = new Date()
+    setViewMonth(new Date(today.getFullYear(), today.getMonth(), 1))
+    setSelectedDate(dateKey(today))
+    setTodayKey(dateKey(today))
+  }
+
   const runningJob = history.find(h => h.state === 'running')
   const queuedJobs = history.filter(h => h.state === 'queued').sort((a, b) => (a.queue_pos ?? 999) - (b.queue_pos ?? 999))
+  const monthYear = viewMonth.getFullYear()
+  const monthIndex = viewMonth.getMonth()
+  const leading = (new Date(monthYear, monthIndex, 1).getDay() + 6) % 7
+  const monthDays = new Date(monthYear, monthIndex + 1, 0).getDate()
+  const trailing = (7 - (leading + monthDays) % 7) % 7
+  const dayCells = [
+    ...Array.from({ length: leading }, () => null),
+    ...Array.from({ length: monthDays }, (_, i) => i + 1),
+    ...Array.from({ length: trailing }, () => null),
+  ]
+  const dayCounts = history.reduce((acc, h) => {
+    const key = String(h.created || '').slice(0, 10)
+    if (key) acc[key] = (acc[key] || 0) + 1
+    return acc
+  }, {})
+  const selectedTasks = history.filter(h => String(h.created || '').slice(0, 10) === selectedDate)
+  const selectedParts = selectedDate.split('-').map(Number)
+  const selectedWeekday = WEEKDAYS[(new Date(selectedParts[0], selectedParts[1] - 1, selectedParts[2]).getDay() + 6) % 7]
+  const progressPct = job
+    ? (job.state === 'error' ? 100 : Math.min(100, Math.max(0, job.progress?.pct ?? (job.state === 'done' ? 100 : 0))))
+    : 0
+  const progressHue = Math.round(215 - progressPct * 0.8)
+  const progressColor = job?.state === 'error' ? '#dc2626' : `hsl(${progressHue} 78% 42%)`
+  const progressFill = job?.state === 'error'
+    ? 'linear-gradient(90deg, #ef4444, #dc2626)'
+    : `linear-gradient(90deg, hsl(${progressHue - 14} 82% 50%), hsl(${progressHue} 78% 43%))`
 
   return (
     <div>
@@ -128,6 +209,7 @@ export default function FillView() {
         {tpls.items?.length > 0 && (
           <div className="tpl-list">
             <div className="tpl-tools">
+              <b className="picker-title">待生成模板</b>
               <span className="muted">已选 {selected.length} / {tpls.items.length}</span>
               <button className="icon-btn" onClick={() => setSelected(tpls.items.map(f => `${tpls.dir}/${f}`))}>全选</button>
               <button className="icon-btn" onClick={() => setSelected([])}>全不选</button>
@@ -136,19 +218,45 @@ export default function FillView() {
               const full = `${tpls.dir}/${f}`
               return (
                 <label key={f} className="tpl-item">
-                  <input type="checkbox" checked={selected.includes(full)} onChange={() => toggle(full)} />
+                  <input type="checkbox" checked={selected.includes(full)} onChange={() => toggle(full, setSelected)} />
                   <span>{f}</span>
                 </label>
               )
             })}
           </div>
         )}
-        <div className="filters" style={{ marginTop: 8 }}>
-          <label style={{ margin: 0 }}>包名(tag) <input style={{ width: 120 }} placeholder="包3" value={tag} onChange={e => setTag(e.target.value)} /></label>
-          <label style={{ margin: 0 }}>模块库 <input style={{ width: 200 }} placeholder="模块库_demo" value={moduleDir} onChange={e => setModuleDir(e.target.value)} /></label>
-          <button className="btn primary" onClick={start}>{selected.length > 1 ? `批量生成（${selected.length}）` : '开始生成'}</button>
+
+        <div className="module-picker">
+          <div className="tpl-tools">
+            <b className="picker-title">回填模块</b>
+            <span className="muted">已选 {selectedModules.length} / {modules.length} · 仅更新已勾选模块</span>
+            <button className="icon-btn" onClick={() => setSelectedModules(modules.map(m => m.name))}>全选</button>
+            <button className="icon-btn" onClick={() => setSelectedModules([])}>全不选</button>
+          </div>
+          {modules.length === 0
+            ? <span className="muted">暂无可用模块</span>
+            : (
+              <div className="module-grid">
+                {modules.map(m => (
+                  <label key={m.name} className="module-item" title={m.name}>
+                    <input
+                      type="checkbox" checked={selectedModules.includes(m.name)}
+                      onChange={() => toggle(m.name, setSelectedModules)} />
+                    <span>{m.name}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+        </div>
+
+        <div className="filters" style={{ marginTop: 12, marginBottom: 0 }}>
+          <button className="btn primary" onClick={start} disabled={!selected.length || !selectedModules.length}>
+            {selected.length > 1 ? `批量生成（${selected.length}）` : '生成成稿'}
+          </button>
           {msg && <span style={{ color: '#b91c1c', fontSize: 13 }}>{msg}</span>}
-          {selected.length > 1 && <span className="muted" style={{ fontSize: 12 }}>多选时按文件名自动生成包名，按顺序串行执行</span>}
+          <span className="muted" style={{ fontSize: 12 }}>
+            包名自动取文件名中的包号；每个任务仅使用已勾选的 {selectedModules.length} 个模块，按顺序串行执行
+          </span>
         </div>
       </div>
 
@@ -162,18 +270,24 @@ export default function FillView() {
               : `失败（${job.tag}）`}
           </h3>
           <div className="stats">
-            <span>模板 <b>{job.template}</b></span>
+            <span>模板 <b>{fileName(job.template)}</b></span>
             <span>状态 <b>{STATE_LABEL[job.state] || job.state}</b></span>
-            {job.out_docx && <span>成稿 <b>{job.out_docx}</b></span>}
+            {Array.isArray(job.modules) && <span>模块 <b>{job.modules.length} 个</b></span>}
+            {job.out_docx && <span>成稿 <b>{fileName(job.out_docx)}</b></span>}
           </div>
-          {(job.state === 'running' || job.state === 'done') && (
+          {Array.isArray(job.modules) && job.modules.length > 0 && (
+            <div className="selected-module-note" title={job.modules.join('、')}>本次使用：{job.modules.join('、')}</div>
+          )}
+          {['running', 'done', 'error'].includes(job.state) && (
             <div className="progress-box">
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${Math.min(100, Math.max(0, job.progress?.pct ?? (job.state === 'done' ? 100 : 0)))}%` }} />
+              <div className={`progress-track${job.state === 'error' ? ' progress-error' : ''}`}>
+                <div className="progress-fill" style={{ width: `${progressPct}%`, background: progressFill }} />
               </div>
               <div className="progress-line">
-                <b>{Math.round(job.progress?.pct ?? (job.state === 'done' ? 100 : 0))}%</b>
-                <span>{job.progress?.stage || (job.state === 'done' ? '完成' : '准备中…')}</span>
+                <b style={{ color: progressColor }}>{Math.round(progressPct)}%</b>
+                <span style={{ color: job.state === 'error' ? '#b91c1c' : undefined }}>
+                  {job.state === 'error' ? '执行失败' : (job.progress?.stage || (job.state === 'done' ? '完成' : '准备中…'))}
+                </span>
                 {job.progress?.detail && <span className="muted">{job.progress.detail}</span>}
               </div>
             </div>
@@ -185,10 +299,11 @@ export default function FillView() {
           )}
           {job.state === 'error' && <pre className="errbox">{job.error}</pre>}
           {job.state === 'done' && job.result && (
-            <div>
-              <p style={{ color: job.result['通过'] ? '#16a34a' : '#b45309', fontWeight: 600 }}>
-                {job.result['通过'] ? '✅ 通过（人工终审）' : '⚠️ 有需关注项'}
-              </p>
+            <div className="result-panel">
+              <div className={`result-banner ${job.result['通过'] ? 'ok' : 'warn'}`}>
+                <b>{job.result['通过'] ? '✓ 检查通过' : '! 有需关注项'}</b>
+                <span>{job.result['通过'] ? '自动检查已完成，仍请人工终审' : '请先核对下方提示，再进入人工终审'}</span>
+              </div>
               <div className="stats">
                 <span>段落 <b>{job.result.summary['成稿段落']}</b></span>
                 <span>表格 <b>{job.result.summary['成稿表格']}</b></span>
@@ -196,13 +311,51 @@ export default function FillView() {
                 <span>空白叶 <b>{job.result.summary['成稿空白叶']}</b></span>
               </div>
               {job.result['未填充空白']?.length > 0 && (
-                <div className="muted">{job.result['未填充空白'].length} 处待确认：{job.result['未填充空白'].join('；')}</div>
+                <div className="result-section attention">
+                  <div className="result-section-head">
+                    <b>未填充空白</b>
+                    <span>{job.result['未填充空白'].length} 处待确认</span>
+                  </div>
+                  <div className="result-tag-list">
+                    {job.result['未填充空白'].map((item, i) => <span key={i} className="result-tag">{item}</span>)}
+                  </div>
+                </div>
               )}
               {job.result['批注清单']?.length > 0 && (
-                <div className="muted">{job.result['批注清单'].length} 条自动改动（已加批注）：{job.result['批注清单'].map(o => `[${o.章节}] ${o.动作}`).join('；')}</div>
+                <div className="result-section">
+                  <div className="result-section-head">
+                    <b>自动改动</b>
+                    <span>{job.result['批注清单'].length} 条 · 均已在成稿中加批注</span>
+                  </div>
+                  <div className="change-list">
+                    {job.result['批注清单'].map((item, i) => {
+                      const [kind, detail] = splitAction(item.动作)
+                      return (
+                        <div key={i} className="change-item">
+                          <span className="change-number">{i + 1}</span>
+                          <div className="change-body">
+                            <div className="change-head">
+                              <span className="change-kind">{kind}</span>
+                              <b>{item.章节}</b>
+                            </div>
+                            <div className="change-detail">{detail}</div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
               )}
               {job.result['保留事项']?.length > 0 && (
-                <div className="muted">{job.result['保留事项'].length} 条保留事项：{job.result['保留事项'].join('；')}</div>
+                <div className="result-section">
+                  <div className="result-section-head">
+                    <b>保留事项</b>
+                    <span>{job.result['保留事项'].length} 条 · 请人工决定</span>
+                  </div>
+                  <div className="result-tag-list">
+                    {job.result['保留事项'].map((item, i) => <span key={i} className="result-tag">{item}</span>)}
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -218,7 +371,7 @@ export default function FillView() {
               <span className="queue-pos">第 {q.queue_pos ?? i + 1} 位</span>
               <div className="queue-info">
                 <b>{q.tag || q.id}</b>
-                <span className="muted">{String(q.template || '').split('/').pop()}</span>
+                <span className="muted">{fileName(q.template)}</span>
               </div>
               <button className="icon-btn" onClick={() => cancelJob(q.id)}>取消</button>
             </div>
@@ -228,17 +381,74 @@ export default function FillView() {
 
       <div className="card glass-top">
         <h3 style={{ marginTop: 0 }}>历史任务（{history.length}）</h3>
-        {history.length === 0 && <p className="muted">暂无任务。</p>}
-        {history.map((h, i) => (
-          <div key={h.id} className="version-item">
-            <span className="seq">{i + 1}.</span> <b>{h.tag || h.id}</b> · {STATE_LABEL[h.state] || h.state} · {h.created}
-            {h.state === 'queued' && h.queue_pos ? <span className="muted"> · 第 {h.queue_pos} 位</span> : null}
-            {h.state === 'running' && h.progress ? <span className="muted"> · {Math.round(h.progress.pct || 0)}% {h.progress.stage || ''}</span> : null}
-            {h.out_docx && <span className="muted"> · {h.out_docx}</span>}
-            {h.state === 'queued' && <button className="icon-btn" onClick={() => cancelJob(h.id)}>取消</button>}
-            {h.state === 'error' && h.error && <div className="muted" style={{ color: '#b91c1c' }}>{String(h.error).slice(0, 200)}</div>}
-          </div>
-        ))}
+        <div className="history-layout">
+          <section className="calendar-panel">
+            <div className="calendar-head">
+              <button className="calendar-nav" onClick={() => goMonth(-1)} aria-label="上个月">‹</button>
+              <b>{monthYear}年{monthIndex + 1}月</b>
+              <button className="calendar-nav" onClick={() => goMonth(1)} aria-label="下个月">›</button>
+              <button className="icon-btn calendar-today" onClick={goToday}>今天</button>
+            </div>
+            <div className="calendar-grid">
+              {WEEKDAYS.map(d => <div key={d} className="calendar-weekday">{d}</div>)}
+              {dayCells.map((day, i) => {
+                if (!day) return <div key={`empty-${i}`} className="calendar-day empty" />
+                const key = `${monthYear}-${pad2(monthIndex + 1)}-${pad2(day)}`
+                const count = dayCounts[key] || 0
+                return (
+                  <button
+                    type="button" key={key}
+                    className={`calendar-day${key === selectedDate ? ' selected' : ''}${key === todayKey ? ' today' : ''}${count ? ' has-tasks' : ''}`}
+                    onClick={() => setSelectedDate(key)} aria-pressed={key === selectedDate}>
+                    <span className="day-number">{day}</span>
+                    {count > 0 && <span className="day-count">{count}</span>}
+                  </button>
+                )
+              })}
+            </div>
+            <div className="calendar-legend"><span className="legend-dot" />有任务记录的日期会显示数量</div>
+          </section>
+
+          <section className="day-tasks">
+            <div className="day-tasks-head">
+              <div>
+                <b>{selectedParts[0]}年{selectedParts[1]}月{selectedParts[2]}日</b>
+                <span className="muted"> · 星期{selectedWeekday}</span>
+              </div>
+              <span className="day-total">{selectedTasks.length} 条记录</span>
+            </div>
+            {selectedTasks.length === 0 && <div className="day-empty">当日暂无任务记录</div>}
+            <div className="task-list">
+              {selectedTasks.map(h => (
+                <div key={h.id} className="task-row">
+                  <div className="task-time">{String(h.created || '').slice(11, 16) || '--:--'}</div>
+                  <div className="task-main">
+                    <div className="task-top">
+                      <b>{h.tag || h.id}</b>
+                      <span className={`state-pill state-${h.state}`}>{STATE_LABEL[h.state] || h.state}</span>
+                    </div>
+                    <div className="task-meta" title={h.template}>{fileName(h.template)}</div>
+                    <div className="task-meta">
+                      {Array.isArray(h.modules) ? `模块 ${h.modules.length} 个` : '全部模块'}
+                      {h.out_docx ? ` · ${fileName(h.out_docx)}` : ''}
+                      {h.state === 'queued' && h.queue_pos ? ` · 第 ${h.queue_pos} 位` : ''}
+                      {h.state === 'running' && h.progress ? ` · ${Math.round(h.progress.pct || 0)}% ${h.progress.stage || ''}` : ''}
+                    </div>
+                    {h.state === 'error' && h.error && (
+                      <div className="task-error">{String(h.error).split('\n').slice(-1)[0].slice(0, 140)}</div>
+                    )}
+                  </div>
+                  <div className="task-actions">
+                    {h.state === 'queued' && <button className="icon-btn" onClick={() => cancelJob(h.id)}>取消</button>}
+                    {['done', 'error', 'cancelled'].includes(h.state) && (
+                      <button className="icon-btn danger" onClick={() => deleteJob(h.id)}>删除</button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   )

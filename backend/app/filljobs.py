@@ -83,7 +83,7 @@ def _ensure_worker_locked():
     _worker.start()
 
 
-def start(template, module_dir, out_dir, tag):
+def start(template, module_dir, out_dir, tag, modules=None):
     """把任务加入队列，由单 worker 串行执行；返回任务快照。"""
     _load_once()
     job_id = uuid.uuid4().hex[:12]
@@ -92,6 +92,7 @@ def start(template, module_dir, out_dir, tag):
     job = {"id": job_id, "state": "queued",
            "template": template, "module_dir": module_dir,
            "out_dir": out_dir, "tag": tag,
+           "modules": None if modules is None else list(modules),
            "created": now, "started": None, "finished": None,
            "progress": {"pct": 0, "stage": "排队中", "detail": "", "updated": ts},
            "logs": [f"{ts} 已进入队列"],
@@ -128,6 +129,24 @@ def cancel(job_id):
         except Exception:
             pass
         return _snapshot(job), None
+
+
+def delete(job_id):
+    """删除已结束任务的历史记录；不删除磁盘上的成稿或检查报告。"""
+    _load_once()
+    with LOCK:
+        job = _jobs.get(job_id)
+        if job is None:
+            return None, "not_found"
+        if job.get("state") in ("queued", "running"):
+            return _snapshot(job), "active"
+        _jobs.pop(job_id, None)
+        try:
+            _save()
+        except Exception:
+            _jobs[job_id] = job
+            raise
+        return job, None
 
 
 def _worker_loop():
@@ -169,6 +188,7 @@ def _run_job(job_id):
         if job is None:
             return
         template, module_dir, out_dir, tag = job["template"], job["module_dir"], job["out_dir"], job["tag"]
+        modules = job.get("modules")
 
     def on_progress(pct, stage, detail=''):
         ts = _ts()
@@ -187,7 +207,7 @@ def _run_job(job_id):
                 pass
 
     try:
-        res = run(template, module_dir, out_dir, tag, progress=on_progress)
+        res = run(template, module_dir, out_dir, tag, progress=on_progress, modules=modules)
         with LOCK:
             j = _jobs.get(job_id)
             if j is not None:

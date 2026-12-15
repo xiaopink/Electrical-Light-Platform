@@ -386,8 +386,11 @@ class Filler3:
                 ins+=len(news)
         return ins
 
-    def run(self, module_dir, only=None, progress=None):
+    def run(self, module_dir, only=None, progress=None, allowed_modules=None):
         man=load_module_manifest(module_dir)
+        if allowed_modules is not None:
+            allowed=set(allowed_modules)
+            man=[m for m in man if m['模块名称'] in allowed]
         rows=[]
         chapters=[n for n in self.flat if len(n['path'])==1 and not (n['title'].startswith(('（一）','（二）')) or n['title']=='技术偏差表')]
         if only: chapters=[ch for ch in chapters if ch['title'] in only]

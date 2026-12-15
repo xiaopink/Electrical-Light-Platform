@@ -6,7 +6,7 @@ from .matcher import detect_blank_leaves, load_module_manifest, match_modules
 from .filler3 import Filler3
 from .checker import check
 
-def run(template, module_dir, out_dir, tag, progress=None):
+def run(template, module_dir, out_dir, tag, progress=None, modules=None):
     def report(pct, stage, detail=''):
         if not progress: return
         try:
@@ -25,8 +25,12 @@ def run(template, module_dir, out_dir, tag, progress=None):
     tdoc=Document(template)
     blanks=detect_blank_leaves(tdoc)
     man=load_module_manifest(module_dir)
+    if modules is not None:
+        allowed={str(name).strip() for name in modules}
+        man=[m for m in man if m['模块名称'] in allowed]
     matched,unmatched=match_modules(blanks, man)
     plan={'template':template,'modules':module_dir,'blank_count':len(blanks),
+          'selected_modules':None if modules is None else [m['模块名称'] for m in man],
           'matched':[{'blank':'/'.join(x['path']),'module':x['module']['模块名称']} for x in matched],
           'unmatched':['/'.join(x['path']) for x in unmatched]}
     json.dump(plan,open(os.path.join(out_dir,f'回填计划_{tag}.json'),'w',encoding='utf-8'),ensure_ascii=False,indent=2)
@@ -40,7 +44,7 @@ def run(template, module_dir, out_dir, tag, progress=None):
             return
         pct=14+74*(i/max(total,1))
         report(pct, '逐章回填', f'{i+1}/{total} {title[:26]}')
-    f.run(module_dir, progress=on_chapter)
+    f.run(module_dir, progress=on_chapter, allowed_modules=modules)
     # 3) 检查
     report(92, '生成检查报告', '正在核对空白/占位符/编号/保留内容')
     preserved=rules.get('preserve',[])

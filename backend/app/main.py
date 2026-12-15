@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import app.database as db
 
-app = FastAPI(title="电网标书模块库管理", version="0.1.0")
+app = FastAPI(title="电网标书模块库管理", version="0.4.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
@@ -125,14 +125,16 @@ DEFAULT_MODULE_DIR = str(pathlib.Path(ROOT) / '模块库_demo')
 
 class FillIn(BaseModel):
     template: str                    # 模板 .docx 路径
-    tag: str                         # 包名/标识
+    tag: str = ''                    # 包名/标识；留空时从文件名推导
     module_dir: str = DEFAULT_MODULE_DIR
     out_dir: str = str(pathlib.Path(ROOT) / 'outputs')
+    modules: list[str] | None = None  # None=使用全部模块；列表=仅使用勾选模块
 
 class BatchIn(BaseModel):
     templates: list[str]
     module_dir: str = DEFAULT_MODULE_DIR
     out_dir: str = str(pathlib.Path(ROOT) / 'outputs')
+    modules: list[str] | None = None
 
 def _derive_tags(templates):
     """批量任务的 tag 从文件名自动推导（优先取“包05”这样的包号），冲突时加序号。"""
@@ -152,6 +154,14 @@ def _derive_tags(templates):
         tags.append(tag)
     return tags
 
+def _normalize_modules(modules):
+    if modules is None:
+        return None
+    names = list(dict.fromkeys(str(name).strip() for name in modules if str(name).strip()))
+    if not names:
+        raise HTTPException(400, "请至少选择一个回填模块")
+    return names
+
 @app.get("/api/templates")
 def templates(dir: str = ''):
     d = dir or str(DEFAULT_TEMPLATE_DIR)
@@ -167,11 +177,11 @@ def fill_history():
 
 @app.post("/api/fill")
 def fill(body: FillIn):
-    if not body.tag.strip():
-        raise HTTPException(400, "tag（包名）不能为空")
     if not os.path.isfile(body.template):
         raise HTTPException(404, f"模板不存在: {body.template}")
-    job = filljobs.start(body.template, body.module_dir, body.out_dir, body.tag.strip())
+    tag = body.tag.strip() or _derive_tags([body.template])[0]
+    modules = _normalize_modules(body.modules)
+    job = filljobs.start(body.template, body.module_dir, body.out_dir, tag, modules=modules)
     return job
 
 @app.post("/api/fill/batch")
@@ -182,9 +192,10 @@ def fill_batch(body: BatchIn):
     for t in templates:
         if not os.path.isfile(t):
             raise HTTPException(404, f"模板不存在: {t}")
+    modules = _normalize_modules(body.modules)
     jobs = []
     for t, tag in zip(templates, _derive_tags(templates)):
-        jobs.append(filljobs.start(t, body.module_dir, body.out_dir, tag))
+        jobs.append(filljobs.start(t, body.module_dir, body.out_dir, tag, modules=modules))
     return {"jobs": jobs}
 
 @app.post("/api/fill/{job_id}/cancel")
@@ -195,6 +206,15 @@ def fill_cancel(job_id: str):
     if err == "not_queued":
         raise HTTPException(409, "只有排队中的任务可以取消")
     return job
+
+@app.delete("/api/fill/{job_id}")
+def fill_delete(job_id: str):
+    job, err = filljobs.delete(job_id)
+    if err == "not_found":
+        raise HTTPException(404, f"任务不存在: {job_id}")
+    if err == "active":
+        raise HTTPException(409, "排队中或运行中的任务不能删除")
+    return {"ok": True, "id": job_id}
 
 @app.get("/api/fill/{job_id}")
 def fill_status(job_id: str):

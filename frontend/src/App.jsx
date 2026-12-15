@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react'
 import ModuleList from './components/ModuleList'
 import ModuleDetail from './components/ModuleDetail'
 import FillView from './components/FillView'
+import pkg from '../package.json'
 
 const API = '/api'
+const APP_VERSION = pkg.version
 
 export default function App() {
   const [page, setPage] = useState('modules')
@@ -22,7 +24,7 @@ export default function App() {
           <button className={page === 'modules' ? 'tab on' : 'tab'} onClick={() => setPage('modules')}>模块库</button>
           <button className={page === 'fill' ? 'tab on' : 'tab'} onClick={() => setPage('fill')}>一键成稿</button>
         </nav>
-        <span className="sub">电网投标技术文件自动生成 · Step1 引擎 · 当前版本 <b style={{ color: "#7fe3ff" }}>v0.3.0</b>{health ? ` · 后端${health.status === 'ok' ? `已连接（${health.modules} 模块）` : '未连接'}` : ''}</span>
+        <span className="sub">电网投标技术文件自动生成 · Step1 引擎 · 当前版本 <b style={{ color: "#7fe3ff" }}>v{APP_VERSION}</b>{health ? ` · 后端${health.status === 'ok' ? `已连接（${health.modules} 模块）` : '未连接'}` : ''}</span>
       </header>
       <main>
         {page === 'fill'
@@ -30,10 +32,9 @@ export default function App() {
           : selected
             ? <ModuleDetail name={selected} onBack={() => setSelected(null)} />
             : <ModuleList onSelect={setSelected} />}
-            <footer className="foot">
-        <span>售前轻量化平台 <b>v0.3.0</b></span>
-        <span className="muted">Step1 引擎 · Step2 后端 · Step3 前端 · 模块库 15 · 一键成稿 + 检查报告</span>
-      </footer>
+        <footer className="foot">
+          <span>售前轻量化平台 <b>v{APP_VERSION}</b></span>
+        </footer>
     </main>
     </div>
   )
