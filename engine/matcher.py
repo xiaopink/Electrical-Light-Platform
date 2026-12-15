@@ -2,6 +2,7 @@
 import re, json, os
 from difflib import SequenceMatcher
 from .core import build_section_tree, walk_elements, section_content_stats, SHELL_H1
+from .module_catalog import load_module_manifest
 
 def normalize_title(s):
     s = s.strip()
@@ -42,16 +43,12 @@ def detect_blank_leaves(doc):
                 result.append({'path':list(node['path']),'title':node['title'],'lvl':1,'kind':'chapter-empty'})
     return result
 
-def load_module_manifest(dir):
-    mp=os.path.join(dir,'manifest.json')
-    return json.load(open(mp,encoding='utf-8')) if os.path.exists(mp) else []
-
 def match_modules(blank_leaves, manifest, min_ratio=0.82):
     """给每个空白位匹配模块；返回 (matched_list, unmatched_list)"""
     matched=[]; unmatched=[]
     for bl in blank_leaves:
         # 直接匹配标题
-        hits=[(m, title_sim(bl['title'], m['模块名称'])) for m in manifest]
+        hits=[(m, title_sim(bl['title'], m.get('匹配标题') or m['模块名称'])) for m in manifest]
         hits.sort(key=lambda x:-x[1])
         best, ratio = hits[0]
         if normalize_title(bl['title'])==normalize_title(best['模块名称']) or ratio>=min_ratio:

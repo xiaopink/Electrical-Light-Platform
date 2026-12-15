@@ -397,9 +397,12 @@ class Filler3:
         total=len(chapters)
         for idx,ch in enumerate(chapters):
             if progress: progress(idx, total, ch['title'])
-            mods=[m for m in man if normalize_title(m['模块名称'])==normalize_title(ch['title'])]
+            def match_title(module):
+                return module.get('匹配标题') or module['模块名称']
+
+            mods=[m for m in man if normalize_title(match_title(m))==normalize_title(ch['title'])]
             if not mods:
-                scored=sorted(((title_sim(m['模块名称'],ch['title']),m) for m in man), key=lambda x:-x[0])
+                scored=sorted(((title_sim(match_title(m),ch['title']),m) for m in man), key=lambda x:-x[0])
                 if scored and scored[0][0]>=0.82: mods=[scored[0][1]]
             if not mods: continue
             mode='block_sync' if ch['title'] in self.block_sync else ('preserve' if ch['title'] in self.preserve else 'tree_sync')

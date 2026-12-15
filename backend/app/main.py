@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import app.database as db
 
-app = FastAPI(title="电网标书模块库管理", version="0.4.2")
+app = FastAPI(title="电网标书模块库管理", version="0.5.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
@@ -20,6 +20,7 @@ app.add_middleware(
 @app.on_event("startup")
 def startup():
     db.init_db()
+    _sync_modules_from_directory()
 
 class VersionIn(BaseModel):
     version: str
@@ -29,6 +30,7 @@ class VersionIn(BaseModel):
 
 @app.get("/api/health")
 def health():
+    _sync_modules_from_directory()
     return {"status": "ok", "modules": len(db.all_modules())}
 
 def _norm(s: str) -> str:
@@ -62,6 +64,7 @@ def _match_score(q: str, field: str) -> float:
 
 @app.get("/api/modules")
 def modules(q: str = '', category: str = '', keeper: str = ''):
+    _sync_modules_from_directory()
     rows = db.all_modules()
     if q:
         qn = _norm(q)
@@ -82,6 +85,7 @@ def modules(q: str = '', category: str = '', keeper: str = ''):
 
 @app.get("/api/modules/categories")
 def categories():
+    _sync_modules_from_directory()
     rows = db.all_modules()
     cats = []
     for r in rows:
@@ -91,6 +95,7 @@ def categories():
 
 @app.get("/api/modules/keepers")
 def keepers():
+    _sync_modules_from_directory()
     rows = db.all_modules()
     ks = []
     for r in rows:
@@ -119,9 +124,19 @@ ROOT = str(pathlib.Path(__file__).resolve().parents[2])
 if ROOT not in _sys.path:
     _sys.path.insert(0, ROOT)
 import app.filljobs as filljobs
+from engine.module_catalog import load_module_manifest as load_module_catalog
 
 DEFAULT_TEMPLATE_DIR = '/Users/visionwang/iCloud云盘（归档）/Documents/工作管理/投标/电网/测试/样本/技术文件初版'
 DEFAULT_MODULE_DIR = str(pathlib.Path(ROOT) / '模块库_demo')
+
+def _sync_modules_from_directory():
+    """以模块库_demo 实际 .docx 文件为准，自动同步 manifest 与 SQLite。"""
+    try:
+        records = load_module_catalog(DEFAULT_MODULE_DIR)
+        return db.sync_modules(records)
+    except Exception as exc:
+        print(f"[modules] 模块库目录同步失败: {exc}", file=_sys.stderr)
+        return None
 
 class FillIn(BaseModel):
     template: str                    # 模板 .docx 路径

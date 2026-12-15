@@ -101,6 +101,63 @@ def seed_from_manifest(manifest_path):
         mids.append(mid)
     return mids
 
+def sync_modules(records):
+    """以目录扫描结果为准同步 modules；新增/更新/移除均在单事务内完成。"""
+    if not records:
+        return {'added': 0, 'updated': 0, 'removed': 0}
+    with _lock:
+        conn = get_conn()
+        try:
+            rows = conn.execute('SELECT * FROM modules ORDER BY id').fetchall()
+            existing = {row['name']: dict(row) for row in rows}
+            seen = set()
+            added = updated = removed = 0
+            for rec in records:
+                name = rec.get('模块名称')
+                if not name:
+                    continue
+                seen.add(name)
+                values = (
+                    rec.get('分类', ''), rec.get('文件', ''), rec.get('大小KB', 0),
+                    rec.get('字数', 0), rec.get('图片', 0), rec.get('表格', 0),
+                    rec.get('维护人', ''), rec.get('更新日期', ''), rec.get('概要', ''),
+                )
+                old = existing.get(name)
+                if old:
+                    old_values = (
+                        old.get('category') or '', old.get('file') or '', old.get('size_kb') or 0,
+                        old.get('words') or 0, old.get('images') or 0, old.get('tables') or 0,
+                        old.get('keeper') or '', old.get('updated_at') or '', old.get('summary') or '',
+                    )
+                    if old_values != values:
+                        conn.execute('''UPDATE modules SET category=?, file=?, size_kb=?, words=?,
+                                        images=?, tables=?, keeper=?, updated_at=?, summary=?
+                                        WHERE id=?''', values + (old['id'],))
+                        updated += 1
+                    continue
+                cur = conn.execute('''INSERT INTO modules(name, category, file, size_kb, words, images,
+                                    tables, keeper, updated_at, summary, created_at)
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                                   (name,) + values + (now(),))
+                conn.execute('''INSERT INTO versions(module_id, version, updated_at, keeper, log, file)
+                               VALUES (?,?,?,?,?,?)''',
+                             (cur.lastrowid, 'v1', rec.get('更新日期', ''), rec.get('维护人', ''),
+                              '目录扫描自动入库', rec.get('文件', '')))
+                conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
+                             (cur.lastrowid, 'create', f"模块 <{name}> 从模块库目录自动入库", now()))
+                added += 1
+            for name, old in existing.items():
+                if name in seen:
+                    continue
+                conn.execute('DELETE FROM versions WHERE module_id=?', (old['id'],))
+                conn.execute('DELETE FROM change_logs WHERE module_id=?', (old['id'],))
+                conn.execute('DELETE FROM modules WHERE id=?', (old['id'],))
+                removed += 1
+            conn.commit()
+            return {'added': added, 'updated': updated, 'removed': removed}
+        finally:
+            conn.close()
+
 def all_modules():
     conn = get_conn()
     rows = conn.execute('SELECT * FROM modules ORDER BY id').fetchall()
