@@ -11,7 +11,7 @@ from lxml import etree
 from docx import Document
 from docx.oxml.ns import qn
 from .core import build_section_tree, walk_elements, el_text, el_drawings, el_picts
-from .matcher import normalize_title, load_module_manifest
+from .matcher import normalize_title, load_module_manifest, title_sim
 
 W=qn
 R_NS='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
@@ -52,12 +52,39 @@ def common_prefix_len(a,b):
         n+=1
     return n
 
+def _cell_texts(tr):
+    return [''.join(t.text or '' for t in tc.iter(W('w:t'))).strip() for tc in tr.findall(W('w:tc'))]
+
+def _row_sig(tr):
+    return ''.join(''.join(_cell_texts(tr)).split())
+
+def _table_has_pic(tbl):
+    return bool(tbl.findall('.//' + W('w:drawing')) or tbl.findall('.//' + W('w:pict')))
+
+def _table_data_state(tbl):
+    """返回 (有数据行数, 数据行总数)。整行同文的合并说明行不计入。"""
+    trs = tbl.findall(W('w:tr'))
+    if len(trs) < 2:
+        return 0, 0
+    filled = total = 0
+    for tr in trs[1:]:
+        cells = _cell_texts(tr)
+        uniq = {c for c in cells if c}
+        if len(uniq) == 1 and all(c == next(iter(uniq)) for c in cells):
+            continue
+        total += 1
+        if any(cells):
+            filled += 1
+    return filled, total
+
 class Filler3:
     def __init__(self, template_path, out_path):
         self.tpl_path=template_path; self.out_path=out_path
         self.doc=Document(template_path)
         self.elems=walk_elements(self.doc)
         self.root,self.flat=build_section_tree(self.elems)
+        self._doc_order={id(e):i for i,(_,_,e) in enumerate(self.elems)}
+        self._mod_order={}
         self.parts=_pkg(template_path)
         self.media={}; self.new_rels=[]; self.nextid=7000
         self.numroot=_tree(self.parts['word/numbering.xml']) if 'word/numbering.xml' in self.parts else None
@@ -69,6 +96,8 @@ class Filler3:
         self.annotate_fill=set(self.rules.get('回填并批注',[]))
         self.override_chapters=set(self.rules.get('差异覆盖并批注',[]))
         self.roster_chapters=set(self.rules.get('对象更替并批注',[]))
+        self.strip_pagebreak=set(self.rules.get('去分页',[]))
+        self._strip_pb=False
         self.comment_defs=[]; self.next_comment=0
         self.now_iso=datetime.datetime.now().astimezone().isoformat()
         self.notes=[]
@@ -110,9 +139,24 @@ class Filler3:
         self.parts['word/styles.xml']=_xml(dstroot)
         zf.close()
 
+    def _strip_page_breaks(self, news):
+        """去掉模块段落中的手动分页(w:br type=page 与 w:pageBreakBefore)，空段落保留作空行。"""
+        for e in news:
+            for p in e.iter(W('w:p')):
+                ppr=p.find(W('w:pPr'))
+                if ppr is not None:
+                    for el in list(ppr.findall(W('w:pageBreakBefore'))):
+                        ppr.remove(el)
+                for r in list(p.iter(W('w:r'))):
+                    for br in list(r.findall(W('w:br'))):
+                        if br.get(W('w:type'))=='page':
+                            r.remove(br)
+
     def prep(self, mod_path, sub_elems):
         news=[copy.deepcopy(e) for e in sub_elems]
         self._remap_styles(news, mod_path)
+        if self._strip_pb:
+            self._strip_page_breaks(news)
         zf=zipfile.ZipFile(mod_path)
         relroot=_tree(zf.read('word/_rels/document.xml.rels'))
         relmap={r.get('Id'):(r.get('Type'),r.get('Target')) for r in relroot}
@@ -141,17 +185,25 @@ class Filler3:
                 dst_abs={a.get(W('w:abstractNumId')) for a in self.numroot.findall(W('w:abstractNum'))}
                 for numid in nums:
                     n=src_nums.get(numid)
-                    if n is None or numid in dst_nums: continue
+                    if n is None: continue
                     abid=n.find(W('w:abstractNumId')).get(W('w:val'))
                     sa=[a for a in sroot.findall(W('w:abstractNum')) if a.get(W('w:abstractNumId'))==abid]
                     if not sa: continue
                     k=0
                     while str(k) in dst_abs: k+=1
                     na=copy.deepcopy(sa[0]); na.set(W('w:abstractNumId'),str(k))
-                    kk=0
+                    kk=1  # numId=0 是 OOXML 保留值（取消编号），不能用作真实编号
                     while str(kk) in dst_nums: kk+=1
-                    nn=copy.deepcopy(n); nn.set(W('w:abstractNumId'),str(kk)); nn.find(W('w:abstractNumId')).set(W('w:abstractNumId'),str(k))
-                    self.numroot.append(na); self.numroot.append(nn); dst_abs.add(str(k)); dst_nums.add(str(kk))
+                    nn=copy.deepcopy(n)
+                    nn.set(W('w:numId'), str(kk))
+                    an_el=nn.find(W('w:abstractNumId'))
+                    an_el.set(W('w:val'), str(k))
+                    # abstractNum 必须位于所有 num 之前；num 追加在末尾
+                    first_num=self.numroot.find(W('w:num'))
+                    if first_num is not None: first_num.addprevious(na)
+                    else: self.numroot.append(na)
+                    self.numroot.append(nn)
+                    dst_abs.add(str(k)); dst_nums.add(str(kk))
                     for e in news:
                         for xp in e.iter(W('w:numPr')):
                             ni=xp.find(W('w:numId'))
@@ -189,7 +241,14 @@ class Filler3:
         def rec(n):
             seq.append(n['el']); seq.extend(n['body'])
             for c in n['children']: rec(c)
-        rec(blk); return seq
+        rec(blk)
+        # 按原文档顺序返回：保留表格在子标题之前等原始布局（如检测检验报告的清单表位于报告之前）
+        def pos(e):
+            k=self._mod_order.get(id(e))
+            if k is None: k=self._doc_order.get(id(e),0)
+            return k
+        seq.sort(key=pos)
+        return seq
 
     def chapter_end_anchor(self, ch):
         idx=None
@@ -204,9 +263,7 @@ class Filler3:
         return anchor
 
     def _fill_node_content(self, mod_path, tn, mn, tag, comment_text=None):
-        seq=[]
-        for c in mn['children']: seq.extend(self.collect_block(c))
-        seq.extend(mn['body'])
+        seq=[e for e in self.collect_block(mn) if e is not mn['el']]
         if not seq: return 0
         news=self.prep(mod_path, seq)
         for e in list(tn['body']):
@@ -227,6 +284,30 @@ class Filler3:
         self.insert_seq(tn['el'], news)
         self._wrap_comment(news, comment_text, tag)
         return len(news)
+
+    def _fill_empty_tables(self, mod_path, tn, mn):
+        """模板中表头相同、数据行全空且无图片的表格，用模块中同表头且有数据的表格替换。"""
+        filled=0
+        m_tables=[e for e in mn['body'] if e.tag==W('w:tbl')]
+        if not m_tables: return 0
+        for tt in [e for e in tn['body'] if e.tag==W('w:tbl') and e.getparent() is not None]:
+            if _table_has_pic(tt): continue
+            tf,ttotal=_table_data_state(tt)
+            if not ttotal or tf>0: continue
+            trs=tt.findall(W('w:tr'))
+            if not trs: continue
+            t_sig=_row_sig(trs[0])
+            for mt in m_tables:
+                mtrs=mt.findall(W('w:tr'))
+                if not mtrs or _row_sig(mtrs[0])!=t_sig: continue
+                mf,_=_table_data_state(mt)
+                if mf==0: continue
+                news=self.prep(mod_path,[mt])
+                tt.addnext(news[0])
+                tt.getparent().remove(tt)
+                filled+=1
+                break
+        return filled
 
     # ---------- 递归同步 ----------
     def _reconcile(self, mod_path, tn, mn, mode, chapter, annotate_override, annotate_roster, parent_tag):
@@ -257,6 +338,8 @@ class Filler3:
                     if e.getparent() is not None: e.getparent().remove(e)
                 self.insert_seq(tn['el'], news)
                 ins+=len(news)
+        # 表格回填：模板空数据表 -> 模块同表头数据表（如业绩文件业绩表）
+        ins+=self._fill_empty_tables(mod_path, tn, mn)
         # 子块递归
         tkids=tn['children']
         tk=[(normalize_title(c['title']),c) for c in tkids]
@@ -303,27 +386,41 @@ class Filler3:
                 ins+=len(news)
         return ins
 
-    def run(self, module_dir, only=None):
+    def run(self, module_dir, only=None, progress=None):
         man=load_module_manifest(module_dir)
         rows=[]
-        for ch in [n for n in self.flat if len(n['path'])==1]:
-            if only and ch['title'] not in only: continue
-            if ch['title'].startswith(('（一）','（二）')) or ch['title']=='技术偏差表': continue
+        chapters=[n for n in self.flat if len(n['path'])==1 and not (n['title'].startswith(('（一）','（二）')) or n['title']=='技术偏差表')]
+        if only: chapters=[ch for ch in chapters if ch['title'] in only]
+        total=len(chapters)
+        for idx,ch in enumerate(chapters):
+            if progress: progress(idx, total, ch['title'])
             mods=[m for m in man if normalize_title(m['模块名称'])==normalize_title(ch['title'])]
+            if not mods:
+                scored=sorted(((title_sim(m['模块名称'],ch['title']),m) for m in man), key=lambda x:-x[0])
+                if scored and scored[0][0]>=0.82: mods=[scored[0][1]]
             if not mods: continue
             mode='block_sync' if ch['title'] in self.block_sync else ('preserve' if ch['title'] in self.preserve else 'tree_sync')
-            mdoc=Document(os.path.join(module_dir,mods[0]['文件']))
-            mroot,mflat=build_section_tree(walk_elements(mdoc))
+            mp=os.path.join(module_dir,mods[0]['文件'])
+            mdoc=Document(mp)
+            melems=walk_elements(mdoc)
+            mroot,mflat=build_section_tree(melems)
+            self._mod_order={id(e):i for i,(_,_,e) in enumerate(melems)}
             mch=next((n for n in mflat if normalize_title(n['title'])==normalize_title(ch['title'])),None)
+            if not mch:
+                mch=next((n for n in mflat if len(n['path'])==1 and title_sim(n['title'],ch['title'])>=0.82),None)
+            if not mch:
+                mch=next((n for n in mflat if len(n['path'])==1),None)
             if not mch: 
                 rows.append((ch['title'],0,0)); continue
             if mode=='preserve':
                 print(f'  [{ch["title"][:26]:28s}] 保留'); rows.append((ch['title'],0,0)); continue
             annotate_override = ch['title'] in self.override_chapters
             annotate_roster   = ch['title'] in self.roster_chapters
-            ins=self._reconcile(os.path.join(module_dir,mods[0]['文件']), ch, mch, mode, ch['title'], annotate_override, annotate_roster, '')
+            self._strip_pb = ch['title'] in self.strip_pagebreak
+            ins=self._reconcile(mp, ch, mch, mode, ch['title'], annotate_override, annotate_roster, '')
             rows.append((ch['title'],ins,1))
             print(f'  [{ch["title"][:26]:28s}] 同步 {ins} 元素')
+        if progress: progress(total, total, '')
         self.save()
         return rows
 
@@ -359,6 +456,8 @@ class Filler3:
                 mime={'png':'image/png','jpeg':'image/jpeg','jpg':'image/jpeg','gif':'image/gif','bmp':'image/bmp','emf':'image/x-emf','wmf':'image/x-wmf'}.get(ext,'application/octet-stream')
                 d=etree.SubElement(ct,CT_ROOT+'Default'); d.set('Extension',ext); d.set('ContentType',mime); exts.add(ext)
         self.parts['[Content_Types].xml']=_xml(ct)
+        if self.numroot is not None:
+            self.parts['word/numbering.xml']=_xml(self.numroot)
         self.parts['word/document.xml']=_xml(self.doc.element.body.getroottree().getroot())
         for pn,blob in self.media.items(): self.parts[pn]=blob
         os.makedirs(os.path.dirname(self.out_path),exist_ok=True)

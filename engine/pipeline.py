@@ -6,7 +6,15 @@ from .matcher import detect_blank_leaves, load_module_manifest, match_modules
 from .filler3 import Filler3
 from .checker import check
 
-def run(template, module_dir, out_dir, tag):
+def run(template, module_dir, out_dir, tag, progress=None):
+    def report(pct, stage, detail=''):
+        if not progress: return
+        try:
+            progress(pct, stage, detail)
+        except Exception:
+            pass
+
+    report(2, '读取模板', os.path.basename(template))
     os.makedirs(out_dir, exist_ok=True)
     out_docx=os.path.join(out_dir, f'成稿_{tag}.docx')
     out_md=os.path.join(out_dir, f'检查报告_{tag}.md')
@@ -22,16 +30,26 @@ def run(template, module_dir, out_dir, tag):
           'matched':[{'blank':'/'.join(x['path']),'module':x['module']['模块名称']} for x in matched],
           'unmatched':['/'.join(x['path']) for x in unmatched]}
     json.dump(plan,open(os.path.join(out_dir,f'回填计划_{tag}.json'),'w',encoding='utf-8'),ensure_ascii=False,indent=2)
+    report(10, '识别空白并匹配模块', f'空白 {len(blanks)} 处，匹配 {len(matched)} 处')
     # 2) 回填（模块内容优先，差异自动加批注）
+    report(14, '加载成稿引擎', '')
     f=Filler3(template,out_docx)
-    f.run(module_dir)
+    def on_chapter(i, total, title):
+        if i>=total:
+            report(88, '写入成稿', '正在保存 docx（含媒体/批注）')
+            return
+        pct=14+74*(i/max(total,1))
+        report(pct, '逐章回填', f'{i+1}/{total} {title[:26]}')
+    f.run(module_dir, progress=on_chapter)
     # 3) 检查
+    report(92, '生成检查报告', '正在核对空白/占位符/编号/保留内容')
     preserved=rules.get('preserve',[])
     covered=set(rules.get('差异覆盖并批注',[]))|set(rules.get('对象更替并批注',[]))|set(rules.get('回填并批注',[]))|set(rules.get('preserve',[]))
     res=check(template,out_docx,out_md,out_json,preserved, overrides=f.override_log, notes=f.notes, covered_chapters=covered)
     res['批注清单']=f.override_log
     res['保留事项']=f.notes
     json.dump(res,open(out_json,'w',encoding='utf-8'),ensure_ascii=False,indent=2)
+    report(100, '完成', '')
     print(f'[{tag}] 成稿: {out_docx}')
     print(f'[{tag}] 报告: {out_md}  通过={res["通过"]}  批注={len(f.override_log)}')
     return res

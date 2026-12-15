@@ -1,6 +1,7 @@
 """FastAPI 入口：模块库管理接口（Step2）。"""
 import difflib
 import os
+import re
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -119,7 +120,7 @@ if ROOT not in _sys.path:
     _sys.path.insert(0, ROOT)
 import app.filljobs as filljobs
 
-DEFAULT_TEMPLATE_DIR = '/Users/visionwang/iCloud云盘（归档）/Documents/工作管理/投标/电网/测试/样本/模板解压/技术模板'
+DEFAULT_TEMPLATE_DIR = '/Users/visionwang/iCloud云盘（归档）/Documents/工作管理/投标/电网/测试/样本/技术文件初版'
 DEFAULT_MODULE_DIR = str(pathlib.Path(ROOT) / '模块库_demo')
 
 class FillIn(BaseModel):
@@ -127,6 +128,29 @@ class FillIn(BaseModel):
     tag: str                         # 包名/标识
     module_dir: str = DEFAULT_MODULE_DIR
     out_dir: str = str(pathlib.Path(ROOT) / 'outputs')
+
+class BatchIn(BaseModel):
+    templates: list[str]
+    module_dir: str = DEFAULT_MODULE_DIR
+    out_dir: str = str(pathlib.Path(ROOT) / 'outputs')
+
+def _derive_tags(templates):
+    """批量任务的 tag 从文件名自动推导（优先取“包05”这样的包号），冲突时加序号。"""
+    used = set()
+    tags = []
+    for t in templates:
+        stem = os.path.splitext(os.path.basename(t))[0]
+        m = re.search(r'包\s*([0-9A-Za-z一二三四五六七八九十]+)', stem)
+        base = (f'包{m.group(1)}' if m else stem).strip() or 'task'
+        base = base[:60]
+        tag = base
+        i = 2
+        while tag in used:
+            tag = f'{base[:56]}_{i}'
+            i += 1
+        used.add(tag)
+        tags.append(tag)
+    return tags
 
 @app.get("/api/templates")
 def templates(dir: str = ''):
@@ -148,6 +172,28 @@ def fill(body: FillIn):
     if not os.path.isfile(body.template):
         raise HTTPException(404, f"模板不存在: {body.template}")
     job = filljobs.start(body.template, body.module_dir, body.out_dir, body.tag.strip())
+    return job
+
+@app.post("/api/fill/batch")
+def fill_batch(body: BatchIn):
+    templates = [t for t in body.templates if t]
+    if not templates:
+        raise HTTPException(400, "未选择模板")
+    for t in templates:
+        if not os.path.isfile(t):
+            raise HTTPException(404, f"模板不存在: {t}")
+    jobs = []
+    for t, tag in zip(templates, _derive_tags(templates)):
+        jobs.append(filljobs.start(t, body.module_dir, body.out_dir, tag))
+    return {"jobs": jobs}
+
+@app.post("/api/fill/{job_id}/cancel")
+def fill_cancel(job_id: str):
+    job, err = filljobs.cancel(job_id)
+    if err == "not_found":
+        raise HTTPException(404, f"任务不存在: {job_id}")
+    if err == "not_queued":
+        raise HTTPException(409, "只有排队中的任务可以取消")
     return job
 
 @app.get("/api/fill/{job_id}")
