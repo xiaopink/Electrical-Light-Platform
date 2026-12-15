@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { synchronizeModuleSelection } from '../moduleSync'
+import { defaultModuleNames, groupModules, synchronizeModuleSelection } from '../moduleSync'
 
 const API = '/api'
 const STATE_LABEL = { queued: '排队中', running: '运行中', done: '已完成', error: '失败', cancelled: '已取消' }
@@ -230,6 +230,22 @@ export default function FillView() {
   const progressFill = job?.state === 'error'
     ? 'linear-gradient(90deg, #ef4444, #dc2626)'
     : `linear-gradient(90deg, hsl(${progressHue - 14} 82% 50%), hsl(${progressHue} 78% 43%))`
+  const moduleGroups = groupModules(modules).map((group, index) => {
+    const names = group.items.map(item => item.name)
+    const bases = names.map(name => name.replace(/[（(][^（）()]*[）)]\s*$/, ''))
+    const isVariantGroup = group.items.length > 1 || group.key !== names[0]
+    const commonBase = isVariantGroup && bases.every(base => base === bases[0]) ? bases[0] : ''
+    return {
+      ...group,
+      index,
+      label: commonBase || group.key,
+      variants: group.items.map((item, i) => ({
+        ...item,
+        label: commonBase ? names[i].slice(commonBase.length).replace(/^[（(]|[）)]$/g, '') || names[i] : names[i],
+      })),
+    }
+  })
+  const enabledGroupCount = moduleGroups.filter(group => group.items.some(item => selectedModules.includes(item.name))).length
 
   return (
     <div>
@@ -266,22 +282,56 @@ export default function FillView() {
         <div className="module-picker">
           <div className="tpl-tools">
             <b className="picker-title">填充模块</b>
-            <span className="muted">已选 {selectedModules.length} / {modules.length} · 仅更新已勾选模块</span>
-            <button className="icon-btn" onClick={() => updateModuleSelection(modules.map(m => m.name))}>全选</button>
+            <span className="muted">已启用 {enabledGroupCount} / {moduleGroups.length} 个章节 · 已选 {selectedModules.length} 个模块</span>
+            <button className="icon-btn" onClick={() => updateModuleSelection(defaultModuleNames(modules))}>全选</button>
             <button className="icon-btn" onClick={() => updateModuleSelection([])}>全不选</button>
           </div>
           {modules.length === 0
             ? <span className="muted">暂无可用模块</span>
             : (
               <div className="module-grid">
-                {modules.map(m => (
-                  <label key={m.name} className="module-item" title={m.name}>
-                    <input
-                      type="checkbox" checked={selectedModules.includes(m.name)}
-                      onChange={() => updateModuleSelection(prev => prev.includes(m.name) ? prev.filter(x => x !== m.name) : [...prev, m.name])} />
-                    <span>{m.name}</span>
-                  </label>
-                ))}
+                {moduleGroups.map(group => {
+                  const selected = group.items.find(item => selectedModules.includes(item.name))
+                  const enabled = Boolean(selected)
+                  const groupNames = new Set(group.items.map(item => item.name))
+                  const apply = nextSet => updateModuleSelection(modules
+                    .filter(item => nextSet.has(item.name))
+                    .map(item => item.name))
+                  return (
+                    <div key={group.key} className={`module-group${enabled ? ' enabled' : ''}`}>
+                      <label className="module-group-main" title={group.label}>
+                        <input
+                          type="checkbox" checked={enabled}
+                          onChange={e => {
+                            const next = new Set(selectedModules.filter(name => !groupNames.has(name)))
+                            if (e.target.checked) next.add(group.items[0].name)
+                            apply(next)
+                          }} />
+                        <span className="module-group-title">{group.label}</span>
+                        {group.items.length > 1 && <span className="module-variant-count">{group.items.length} 选 1</span>}
+                      </label>
+                      {group.items.length > 1 && (
+                        <div className="variant-list">
+                          {group.variants.map(item => {
+                            const checked = selectedModules.includes(item.name)
+                            return (
+                              <label key={item.name} className={`variant-option${checked ? ' on' : ''}`} title={item.name}>
+                                <input
+                                  type="radio" name={`module-group-${group.index}`} checked={checked}
+                                  onChange={() => {
+                                    const next = new Set(selectedModules.filter(name => !groupNames.has(name)))
+                                    next.add(item.name)
+                                    apply(next)
+                                  }} />
+                                <span>{item.label}</span>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
             )}
         </div>
@@ -292,7 +342,7 @@ export default function FillView() {
           </button>
           {msg && <span style={{ color: '#b91c1c', fontSize: 13 }}>{msg}</span>}
           <span className="muted" style={{ fontSize: 12 }}>
-            包名自动取文件名中的包号；每个任务仅使用已勾选的 {selectedModules.length} 个模块，按顺序串行执行
+            各章节可独立勾选；同章节有多个版本时单选一个。包名自动取文件名中的包号，任务按顺序串行执行
           </span>
         </div>
       </div>

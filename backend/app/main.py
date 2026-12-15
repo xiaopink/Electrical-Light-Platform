@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import app.database as db
 
-app = FastAPI(title="电网标书模块库管理", version="0.5.0")
+app = FastAPI(title="电网标书模块库管理", version="0.6.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
@@ -75,7 +75,7 @@ def modules(q: str = '', category: str = '', keeper: str = ''):
             if score >= 0.6:
                 scored.append((score, r))
         # 按分数降序、同分按 id 升序
-        scored.sort(key=lambda t: (-t[0], t[1]['id']))
+        scored.sort(key=lambda t: (-t[0], t[1].get('sort_order', 9999), t[1]['id']))
         rows = [r for _, r in scored]
     if category:
         rows = [r for r in rows if r['category'] == category]
@@ -132,7 +132,7 @@ DEFAULT_MODULE_DIR = str(pathlib.Path(ROOT) / '模块库_demo')
 def _sync_modules_from_directory():
     """以模块库_demo 实际 .docx 文件为准，自动同步 manifest 与 SQLite。"""
     try:
-        records = load_module_catalog(DEFAULT_MODULE_DIR)
+        records = load_module_catalog(DEFAULT_MODULE_DIR, template_dir=DEFAULT_TEMPLATE_DIR)
         return db.sync_modules(records)
     except Exception as exc:
         print(f"[modules] 模块库目录同步失败: {exc}", file=_sys.stderr)

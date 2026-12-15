@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS modules (
     keeper TEXT DEFAULT '',               -- 维护人
     updated_at TEXT,                      -- 更新日期
     summary TEXT DEFAULT '',              -- 概要
+    sort_order INTEGER DEFAULT 9999,       -- 模板章节顺序
+    match_title TEXT DEFAULT '',           -- 对应的模板章节标题
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS versions (
@@ -47,6 +49,11 @@ def get_conn():
 def init_db():
     conn = get_conn()
     conn.executescript(SCHEMA)
+    cols = {row[1] for row in conn.execute('PRAGMA table_info(modules)').fetchall()}
+    if 'sort_order' not in cols:
+        conn.execute('ALTER TABLE modules ADD COLUMN sort_order INTEGER DEFAULT 9999')
+    if 'match_title' not in cols:
+        conn.execute("ALTER TABLE modules ADD COLUMN match_title TEXT DEFAULT ''")
     conn.commit(); conn.close()
 
 def now():
@@ -121,6 +128,7 @@ def sync_modules(records):
                     rec.get('分类', ''), rec.get('文件', ''), rec.get('大小KB', 0),
                     rec.get('字数', 0), rec.get('图片', 0), rec.get('表格', 0),
                     rec.get('维护人', ''), rec.get('更新日期', ''), rec.get('概要', ''),
+                    int(rec.get('排序', 9999)), rec.get('匹配标题') or name,
                 )
                 old = existing.get(name)
                 if old:
@@ -128,16 +136,19 @@ def sync_modules(records):
                         old.get('category') or '', old.get('file') or '', old.get('size_kb') or 0,
                         old.get('words') or 0, old.get('images') or 0, old.get('tables') or 0,
                         old.get('keeper') or '', old.get('updated_at') or '', old.get('summary') or '',
+                        old.get('sort_order') if old.get('sort_order') is not None else 9999,
+                        old.get('match_title') or '',
                     )
                     if old_values != values:
                         conn.execute('''UPDATE modules SET category=?, file=?, size_kb=?, words=?,
-                                        images=?, tables=?, keeper=?, updated_at=?, summary=?
+                                        images=?, tables=?, keeper=?, updated_at=?, summary=?,
+                                        sort_order=?, match_title=?
                                         WHERE id=?''', values + (old['id'],))
                         updated += 1
                     continue
                 cur = conn.execute('''INSERT INTO modules(name, category, file, size_kb, words, images,
-                                    tables, keeper, updated_at, summary, created_at)
-                                     VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                                    tables, keeper, updated_at, summary, sort_order, match_title, created_at)
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                                    (name,) + values + (now(),))
                 conn.execute('''INSERT INTO versions(module_id, version, updated_at, keeper, log, file)
                                VALUES (?,?,?,?,?,?)''',
@@ -160,7 +171,7 @@ def sync_modules(records):
 
 def all_modules():
     conn = get_conn()
-    rows = conn.execute('SELECT * FROM modules ORDER BY id').fetchall()
+    rows = conn.execute('SELECT * FROM modules ORDER BY sort_order, id').fetchall()
     conn.close()
     return [dict(r) for r in rows]
 

@@ -4,6 +4,7 @@ import os
 import re
 import threading
 from datetime import datetime
+from difflib import SequenceMatcher
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -13,6 +14,7 @@ from .core import heading_level, el_text
 
 _scan_lock = threading.RLock()
 _metrics_cache = {}
+_template_order_cache = {}
 
 
 def _norm_title(value):
@@ -54,7 +56,43 @@ def _auto_summary(metrics):
     return f"模块文件：{metrics['file']}；由模块库文件夹自动识别"
 
 
-def load_module_manifest(module_dir):
+def _template_titles(template_dir):
+    if not template_dir or not os.path.isdir(template_dir):
+        return []
+    candidates = [
+        os.path.join(template_dir, f) for f in os.listdir(template_dir)
+        if f.lower().endswith('.docx') and not f.startswith(('~$', '.'))
+    ]
+    if not candidates:
+        return []
+    path = max(candidates, key=lambda p: (os.stat(p).st_mtime_ns, os.path.basename(p)))
+    stat = os.stat(path)
+    cache_key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+    cached = _template_order_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    doc = Document(path)
+    titles = []
+    for para in doc.paragraphs:
+        text = (para.text or '').strip()
+        if text and heading_level(para) == 1:
+            titles.append(text)
+    _template_order_cache[cache_key] = titles
+    return titles
+
+
+def _template_rank(record, titles):
+    target = _norm_title(record.get('匹配标题') or record.get('模块名称'))
+    best_index, best_score = 9999, 0.0
+    for index, title in enumerate(titles):
+        normalized = _norm_title(title)
+        score = 1.0 if normalized == target else SequenceMatcher(None, normalized, target).ratio()
+        if score > best_score:
+            best_index, best_score = index, score
+    return best_index if best_score >= 0.78 else 9999
+
+
+def load_module_manifest(module_dir, template_dir=None):
     """扫描目录并返回与当前 .docx 文件一致的 manifest；有变化时原子写回。"""
     module_dir = os.path.abspath(module_dir)
     manifest_path = os.path.join(module_dir, 'manifest.json')
@@ -132,6 +170,12 @@ def load_module_manifest(module_dir):
                 '更新日期': datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d'),
                 '概要': summary,
             })
+
+        if template_dir:
+            titles = _template_titles(template_dir)
+            if titles:
+                for rec in result:
+                    rec['排序'] = _template_rank(rec, titles)
 
         if result != existing:
             tmp = manifest_path + '.tmp'
