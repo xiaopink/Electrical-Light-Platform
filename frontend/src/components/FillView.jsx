@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { synchronizeModuleSelection } from '../moduleSync'
 
 const API = '/api'
 const STATE_LABEL = { queued: '排队中', running: '运行中', done: '已完成', error: '失败', cancelled: '已取消' }
@@ -32,6 +33,8 @@ export default function FillView() {
   const [todayKey, setTodayKey] = useState(() => dateKey(new Date()))
   const timer = useRef(null)
   const lastRunning = useRef(null)
+  const modulesRef = useRef([])
+  const selectedModulesRef = useRef([])
 
   const fetchHistory = () => fetch(`${API}/fill/history`).then(r => r.json()).catch(() => [])
 
@@ -71,15 +74,43 @@ export default function FillView() {
         startPolling()
       }
     })
-    fetch(`${API}/modules`)
-      .then(r => r.json())
-      .then(d => {
-        const items = d.items || []
-        setModules(items)
-        setSelectedModules(items.map(m => m.name))
-      })
-      .catch(() => setMsg('模块列表加载失败'))
     return () => stopPolling()
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    let inFlight = false
+    const loadModules = () => {
+      if (inFlight) return
+      inFlight = true
+      fetch(`${API}/modules`, { cache: 'no-store' })
+        .then(r => {
+          if (!r.ok) throw new Error(String(r.status))
+          return r.json()
+        })
+        .then(d => {
+          if (cancelled) return
+          const synced = synchronizeModuleSelection(modulesRef.current, selectedModulesRef.current, d.items || [])
+          modulesRef.current = synced.items
+          selectedModulesRef.current = synced.selected
+          setModules(synced.items)
+          setSelectedModules(synced.selected)
+        })
+        .catch(() => { /* 保留上次成功同步的模块清单 */ })
+        .finally(() => { inFlight = false })
+    }
+    const onFocus = () => loadModules()
+    const onVisibility = () => { if (document.visibilityState === 'visible') loadModules() }
+    loadModules()
+    const moduleTimer = setInterval(loadModules, 5000)
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      cancelled = true
+      clearInterval(moduleTimer)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [])
 
   const scan = async d => {
@@ -97,10 +128,16 @@ export default function FillView() {
   }
 
   const toggle = (value, setter) => setter(prev => prev.includes(value) ? prev.filter(x => x !== value) : [...prev, value])
+  const updateModuleSelection = updater => {
+    const previous = selectedModulesRef.current
+    const next = typeof updater === 'function' ? updater(previous) : updater
+    selectedModulesRef.current = next
+    setSelectedModules(next)
+  }
 
   const start = async () => {
     if (!selected.length) { setMsg('请先扫描并选择模板'); return }
-    if (!selectedModules.length) { setMsg('请至少勾选一个回填模块'); return }
+    if (!selectedModules.length) { setMsg('请至少勾选一个填充模块'); return }
     setMsg('')
     try {
       const r = await fetch(`${API}/fill/batch`, {
@@ -228,10 +265,10 @@ export default function FillView() {
 
         <div className="module-picker">
           <div className="tpl-tools">
-            <b className="picker-title">回填模块</b>
+            <b className="picker-title">填充模块</b>
             <span className="muted">已选 {selectedModules.length} / {modules.length} · 仅更新已勾选模块</span>
-            <button className="icon-btn" onClick={() => setSelectedModules(modules.map(m => m.name))}>全选</button>
-            <button className="icon-btn" onClick={() => setSelectedModules([])}>全不选</button>
+            <button className="icon-btn" onClick={() => updateModuleSelection(modules.map(m => m.name))}>全选</button>
+            <button className="icon-btn" onClick={() => updateModuleSelection([])}>全不选</button>
           </div>
           {modules.length === 0
             ? <span className="muted">暂无可用模块</span>
@@ -241,7 +278,7 @@ export default function FillView() {
                   <label key={m.name} className="module-item" title={m.name}>
                     <input
                       type="checkbox" checked={selectedModules.includes(m.name)}
-                      onChange={() => toggle(m.name, setSelectedModules)} />
+                      onChange={() => updateModuleSelection(prev => prev.includes(m.name) ? prev.filter(x => x !== m.name) : [...prev, m.name])} />
                     <span>{m.name}</span>
                   </label>
                 ))}
