@@ -1,77 +1,219 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { formatFileSize } from '../fileSize'
 
 const API = '/api'
 
-export default function ModuleDetail({ name, onBack }) {
+export default function ModuleDetail({ name, onBack, onRename }) {
   const [d, setD] = useState(null)
-  const [form, setForm] = useState({ version: '', keeper: '', log: '', file: '' })
+  const [form, setForm] = useState({ version: '', keeper: '', log: '' })
+  const [file, setFile] = useState(null)
   const [msg, setMsg] = useState('')
+  const [notice, setNotice] = useState('')
+  const [renaming, setRenaming] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [zoom, setZoom] = useState(false)
+  const [thumbError, setThumbError] = useState(false)
+  const fileRef = useRef(null)
 
-  const load = () => fetch(`${API}/modules/${encodeURIComponent(name)}`).then(r => r.json()).then(setD)
-  useEffect(() => { load() }, [name])
+  useEffect(() => {
+    let cancelled = false
+    fetch(`${API}/modules/${encodeURIComponent(name)}`)
+      .then(r => r.json())
+      .then(data => {
+        if (cancelled) return
+        setD(data)
+        setThumbError(false)
+        setZoom(false)
+      })
+    return () => { cancelled = true }
+  }, [name])
 
-  const submit = async e => {
+  const rename = async e => {
+    e.preventDefault()
+    if (!newName.trim()) { setMsg('请输入新的模块名称'); return }
+    setBusy(true); setMsg(''); setNotice('')
+    try {
+      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rename`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newName.trim() }),
+      })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.detail || String(r.status))
+      setD(data)
+      setRenaming(false)
+      setNewName('')
+      setNotice('模块名称已修改')
+      if (onRename) onRename(data.module.name)
+    } catch (err) {
+      setMsg('改名失败：' + err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const upload = async e => {
     e.preventDefault()
     if (!form.version.trim()) { setMsg('请填写版本号'); return }
-    await fetch(`${API}/modules/${encodeURIComponent(name)}/versions`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(form),
-    })
-    setMsg('已提交 ✓')
-    setForm({ version: '', keeper: '', log: '', file: '' })
-    load()
+    if (!file) { setMsg('请选择要上传的 .docx 模块文件'); return }
+    setBusy(true); setMsg(''); setNotice('')
+    try {
+      const params = new URLSearchParams({
+        version: form.version.trim(), keeper: form.keeper.trim(), log: form.log.trim(), filename: file.name,
+      })
+      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/versions/upload?${params}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+        body: file,
+      })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.detail || String(r.status))
+      setD(data)
+      setForm({ version: '', keeper: '', log: '' })
+      setFile(null)
+      if (fileRef.current) fileRef.current.value = ''
+      setNotice(`版本 ${data.module.active_version} 已上传并覆盖当前模块文件`)
+    } catch (err) {
+      setMsg('上传失败：' + err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const rollback = async () => {
+    const target = d.rollback
+    if (!target) return
+    if (!window.confirm(`确定回滚到 ${target.version} 吗？\n当前上传的文件会被上一版覆盖，回滚备份仅保留一轮。`)) return
+    setBusy(true); setMsg(''); setNotice('')
+    try {
+      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rollback`, { method: 'POST' })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.detail || String(r.status))
+      setD(data)
+      setNotice(`已回滚到版本 ${data.module.active_version}`)
+    } catch (err) {
+      setMsg('回滚失败：' + err.message)
+    } finally {
+      setBusy(false)
+    }
   }
 
   if (!d) return <div className="card glass-top">加载中…</div>
   const m = d.module
+  const thumbKey = `${m.active_version}-${m.file}-${m.size_kb}-${m.updated_at}`
+  const thumbUrl = `${API}/modules/${encodeURIComponent(m.name)}/thumbnail?v=${encodeURIComponent(thumbKey)}`
+
   return (
     <div>
       <span className="back" onClick={onBack}>← 返回列表</span>
       <div className="card glass-top">
-        <h2 style={{ marginTop: 0 }}>{m.name}</h2>
-        <div className="filters">
-          <span className="badge">{m.category}</span>
-          <span>维护人：<b>{m.keeper || '—'}</b></span>
-          <span>更新日期：<b>{m.updated_at}</b></span>
-          <span>文件：{m.file}</span>
+        <div className="module-overview">
+          <div className="module-overview-main">
+            <div className="module-title-row">
+              {renaming ? (
+                <form className="rename-form" onSubmit={rename}>
+                  <input autoFocus value={newName} onChange={e => setNewName(e.target.value)} placeholder="输入新的模块名称" />
+                  <button className="btn" type="submit" disabled={busy}>保存</button>
+                  <button className="btn secondary" type="button" disabled={busy} onClick={() => { setRenaming(false); setNewName('') }}>取消</button>
+                </form>
+              ) : (
+                <>
+                  <h2>{m.name}</h2>
+                  <button className="icon-btn" onClick={() => { setRenaming(true); setNewName(m.name); setMsg(''); setNotice('') }}>✎ 修改名称</button>
+                </>
+              )}
+            </div>
+            {notice && <div className="success-note">✓ {notice}</div>}
+            <div className="filters">
+              <span className="badge">{m.category}</span>
+              <span>当前版本：<b>{m.active_version || 'v1'}</b></span>
+              <span>维护人：<b>{m.keeper || '—'}</b></span>
+              <span>更新日期：<b>{m.updated_at}</b></span>
+              <span>文件：{m.file}</span>
+            </div>
+            <div className="stats">
+              <span>字数 <b>{m.words}</b></span><span>图片 <b>{m.images}</b></span>
+              <span>表格 <b>{m.tables}</b></span><span>文件容量 <b>{formatFileSize(m.size_kb)}</b></span>
+            </div>
+            {m.summary && m.summary !== '(待提炼)' && <p className="muted">概要：{m.summary}</p>}
+          </div>
+
+          <div className="module-thumb-panel">
+            <div className="module-thumb-label"><b>内容缩略图</b><span>首页预览 · 点击放大</span></div>
+            {thumbError ? (
+              <div className="module-thumb-fallback">缩略图暂不可用</div>
+            ) : (
+              <button type="button" className="module-thumb" onClick={() => setZoom(true)} title="点击查看大图">
+                <img key={thumbKey} src={thumbUrl} alt={`${m.name} 首页缩略图`} onError={() => setThumbError(true)} />
+              </button>
+            )}
+          </div>
         </div>
-        <div className="stats">
-          <span>字数 <b>{m.words}</b></span><span>图片 <b>{m.images}</b></span>
-          <span>表格 <b>{m.tables}</b></span><span>大小 <b>{(m.size_kb / 1024).toFixed(1)}MB</b></span>
-        </div>
-        {m.summary && m.summary !== '(待提炼)' && <p className="muted">概要：{m.summary}</p>}
       </div>
 
       <div className="card glass-top">
-        <h3 style={{ marginTop: 0 }}>✎ 提交新版本（更新此模块）</h3>
-        <form onSubmit={submit}>
-          <div className="filters" style={{ marginBottom: 0 }}>
-            <label style={{ margin: 0 }}>版本号 <input style={{ width: 120 }} placeholder="v2" value={form.version} onChange={e => setForm({ ...form, version: e.target.value })} /></label>
-            <label style={{ margin: 0 }}>维护人 <input style={{ width: 140 }} placeholder="自动沿用当前" value={form.keeper} onChange={e => setForm({ ...form, keeper: e.target.value })} /></label>
-            <label style={{ margin: 0 }}>文件 <input style={{ width: 220 }} placeholder="模块文件.docx" value={form.file} onChange={e => setForm({ ...form, file: e.target.value })} /></label>
-            <button className="btn" type="submit">提交</button>
+        <h3 style={{ marginTop: 0 }}>上传新版本（自动覆盖当前模块文件）</h3>
+        <form onSubmit={upload}>
+          <div className="version-form-grid">
+            <label>版本号 <input placeholder="例如 v2" value={form.version} onChange={e => setForm({ ...form, version: e.target.value })} /></label>
+            <label>维护人 <input placeholder="留空沿用当前维护人" value={form.keeper} onChange={e => setForm({ ...form, keeper: e.target.value })} /></label>
+            <label className="file-upload-label">模块文件（.docx）
+              <input
+                ref={fileRef} type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                onChange={e => setFile(e.target.files?.[0] || null)} />
+              <span className="file-upload-name">{file ? `${file.name} · ${formatFileSize(file.size / 1024)}` : '点击选择要覆盖上传的 Word 文档'}</span>
+            </label>
           </div>
           <label>更新日志</label>
-          <textarea rows={2} value={form.log} onChange={e => setForm({ ...form, log: e.target.value })} />
-          {msg && <p style={{ color: '#16a34a', fontSize: 13 }}>{msg}</p>}
+          <textarea rows={2} placeholder="说明本次更新的主要内容" value={form.log} onChange={e => setForm({ ...form, log: e.target.value })} />
+          <div className="upload-actions">
+            <button className="btn" type="submit" disabled={busy}>{busy ? '上传并同步中…' : '上传并覆盖当前版本'}</button>
+            <span className="muted">上传成功后旧文件自动备份，可执行一次一键回滚。</span>
+          </div>
         </form>
+        {msg && <p className="form-error">{msg}</p>}
+        {d.rollback && (
+          <div className="rollback-banner">
+            <div>
+              <b>可一键回滚至 {d.rollback.version}</b>
+              <span className="muted"> · 备份时间 {d.rollback.created_at}，当前文件 {m.file}</span>
+            </div>
+            <button className="btn secondary" type="button" disabled={busy} onClick={rollback}>↩ 一键回滚</button>
+          </div>
+        )}
       </div>
 
       <div className="card glass-top">
         <h3 style={{ marginTop: 0 }}>版本历史（{d.versions.length}）</h3>
         {d.versions.map((v, i) => (
-          <div key={v.id} className="version-item">
-            <span className="seq">{i + 1}.</span> <b>{v.version}</b> · {v.updated_at} · {v.keeper || '—'}
+          <div key={v.id} className={`version-item version-history-item${v.active ? ' active' : ''}`}>
+            <span className="seq">{i + 1}.</span>
+            <b>{v.version}</b>
+            {v.active && <span className="badge version-active-badge">当前生效</span>}
+            <span>· {v.updated_at} · {v.keeper || '—'}</span>
             {v.file && <span className="muted"> · {v.file}</span>}
-            {v.log && <div className="muted" style={{ marginTop: 4 }}>{v.log}</div>}
+            {v.log && <div className="version-log">{v.log}</div>}
           </div>
         ))}
       </div>
 
       <div className="card glass-top">
         <h3 style={{ marginTop: 0 }}>更新日志（{d.logs.length}）</h3>
-        {d.logs.map((l, i) => <div key={l.id} className="log-item"><span className="seq">{i + 1}.</span> <span className="muted">{l.created_at}</span> {l.detail}</div>)}
+        {d.logs.map((l, i) => (
+          <div key={l.id} className="log-item">
+            <span className="seq">{i + 1}.</span><span className="muted">{l.created_at}</span>{l.detail}
+          </div>
+        ))}
       </div>
+
+      {zoom && !thumbError && (
+        <div className="preview-modal" onClick={() => setZoom(false)}>
+          <div className="preview-modal-card" onClick={e => e.stopPropagation()}>
+            <div className="preview-modal-head"><b>{m.name}</b><button className="icon-btn" onClick={() => setZoom(false)}>关闭</button></div>
+            <img src={thumbUrl} alt={`${m.name} 首页预览`} />
+          </div>
+        </div>
+      )}
     </div>
   )
 }

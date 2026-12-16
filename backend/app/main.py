@@ -2,12 +2,14 @@
 import difflib
 import os
 import re
-from fastapi import FastAPI, HTTPException
+import uuid
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import app.database as db
 
-app = FastAPI(title="电网标书模块库管理", version="0.6.0")
+app = FastAPI(title="电网标书模块库管理", version="0.7.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
@@ -27,6 +29,9 @@ class VersionIn(BaseModel):
     keeper: str = ''
     log: str = ''
     file: str = ''
+
+class RenameIn(BaseModel):
+    name: str
 
 @app.get("/api/health")
 def health():
@@ -105,10 +110,82 @@ def keepers():
 
 @app.get("/api/modules/{name}")
 def detail(name: str):
-    d = db.module_detail(name)
+    d = module_ops.detail_payload(name, MODULE_BACKUP_DIR)
     if not d:
         raise HTTPException(404, f"模块不存在: {name}")
     return d
+
+@app.patch("/api/modules/{name}/rename")
+def rename_module(name: str, body: RenameIn):
+    status, message, d = module_ops.rename_module(
+        DEFAULT_MODULE_DIR, MODULE_BACKUP_DIR, DEFAULT_TEMPLATE_DIR, name, body.name,
+    )
+    if status == 'invalid':
+        raise HTTPException(400, message)
+    if status == 'not_found':
+        raise HTTPException(404, message)
+    if status in ('exists', 'unchanged'):
+        raise HTTPException(409, message or '模块名称未变化')
+    if status == 'missing_file':
+        raise HTTPException(409, message)
+    return d
+
+@app.post("/api/modules/{name}/versions/upload")
+async def upload_version(
+    name: str, request: Request, version: str = '', keeper: str = '', log: str = '', filename: str = '',
+):
+    incoming = module_ops.incoming_dir(MODULE_BACKUP_DIR) / f'{uuid.uuid4().hex}.upload'
+    total = 0
+    try:
+        with open(incoming, 'wb') as out:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    raise HTTPException(413, '模块文件不能超过 512 MB')
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(400, '请选择要上传的模块文件')
+        status, message, d = module_ops.upload_module_file(
+            DEFAULT_MODULE_DIR, MODULE_BACKUP_DIR, DEFAULT_TEMPLATE_DIR,
+            name, version, keeper, log, incoming, filename,
+        )
+    finally:
+        if incoming.exists():
+            incoming.unlink()
+    if status == 'invalid':
+        raise HTTPException(400, message)
+    if status == 'not_found':
+        raise HTTPException(404, message)
+    if status in ('duplicate', 'missing_file'):
+        raise HTTPException(409, message)
+    return d
+
+@app.post("/api/modules/{name}/rollback")
+def rollback_module(name: str):
+    status, message, d = module_ops.rollback_module(
+        DEFAULT_MODULE_DIR, MODULE_BACKUP_DIR, DEFAULT_TEMPLATE_DIR, name,
+    )
+    if status == 'not_found':
+        raise HTTPException(404, message)
+    if status == 'no_backup':
+        raise HTTPException(409, message)
+    if status == 'missing_file':
+        raise HTTPException(409, message)
+    return d
+
+@app.get("/api/modules/{name}/thumbnail")
+def module_thumbnail(name: str):
+    _sync_modules_from_directory()
+    module = next((row for row in db.all_modules() if row['name'] == name), None)
+    if not module:
+        raise HTTPException(404, f"模块不存在: {name}")
+    try:
+        path = module_ops.module_thumbnail(DEFAULT_MODULE_DIR, THUMBNAIL_DIR, module)
+    except Exception as exc:
+        raise HTTPException(503, f'缩略图暂不可用: {exc}')
+    return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'no-store'})
 
 @app.post("/api/modules/{name}/versions")
 def add_version(name: str, body: VersionIn):
@@ -124,19 +201,23 @@ ROOT = str(pathlib.Path(__file__).resolve().parents[2])
 if ROOT not in _sys.path:
     _sys.path.insert(0, ROOT)
 import app.filljobs as filljobs
+import app.module_ops as module_ops
 from engine.module_catalog import load_module_manifest as load_module_catalog
 
 DEFAULT_TEMPLATE_DIR = '/Users/visionwang/iCloud云盘（归档）/Documents/工作管理/投标/电网/测试/样本/技术文件初版'
 DEFAULT_MODULE_DIR = str(pathlib.Path(ROOT) / '模块库_demo')
+MODULE_BACKUP_DIR = str(pathlib.Path(ROOT) / '模块库备份')
+THUMBNAIL_DIR = str(pathlib.Path(MODULE_BACKUP_DIR) / '缩略图')
 
 def _sync_modules_from_directory():
     """以模块库_demo 实际 .docx 文件为准，自动同步 manifest 与 SQLite。"""
-    try:
-        records = load_module_catalog(DEFAULT_MODULE_DIR, template_dir=DEFAULT_TEMPLATE_DIR)
-        return db.sync_modules(records)
-    except Exception as exc:
-        print(f"[modules] 模块库目录同步失败: {exc}", file=_sys.stderr)
-        return None
+    with module_ops.ADMIN_LOCK:
+        try:
+            records = load_module_catalog(DEFAULT_MODULE_DIR, template_dir=DEFAULT_TEMPLATE_DIR)
+            return db.sync_modules(records)
+        except Exception as exc:
+            print(f"[modules] 模块库目录同步失败: {exc}", file=_sys.stderr)
+            return None
 
 class FillIn(BaseModel):
     template: str                    # 模板 .docx 路径

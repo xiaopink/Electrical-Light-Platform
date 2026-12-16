@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS modules (
     summary TEXT DEFAULT '',              -- 概要
     sort_order INTEGER DEFAULT 9999,       -- 模板章节顺序
     match_title TEXT DEFAULT '',           -- 对应的模板章节标题
+    active_version TEXT DEFAULT 'v1',      -- 当前生效版本
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS versions (
@@ -54,6 +55,8 @@ def init_db():
         conn.execute('ALTER TABLE modules ADD COLUMN sort_order INTEGER DEFAULT 9999')
     if 'match_title' not in cols:
         conn.execute("ALTER TABLE modules ADD COLUMN match_title TEXT DEFAULT ''")
+    if 'active_version' not in cols:
+        conn.execute("ALTER TABLE modules ADD COLUMN active_version TEXT DEFAULT 'v1'")
     conn.commit(); conn.close()
 
 def now():
@@ -183,7 +186,74 @@ def module_detail(name):
     vers = conn.execute('SELECT * FROM versions WHERE module_id=? ORDER BY id DESC', (row['id'],)).fetchall()
     logs = conn.execute('SELECT * FROM change_logs WHERE module_id=? ORDER BY id DESC LIMIT 50', (row['id'],)).fetchall()
     conn.close()
-    return {'module': dict(row), 'versions': [dict(v) for v in vers], 'logs': [dict(l) for l in logs]}
+    versions = []
+    for item in vers:
+        version = dict(item)
+        version['active'] = version['version'] == (row['active_version'] or 'v1')
+        versions.append(version)
+    return {'module': dict(row), 'versions': versions, 'logs': [dict(l) for l in logs]}
+
+def rename_module(old_name, new_name):
+    """修改模块显示名称；保留模块 ID、版本历史和文件关联。"""
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT * FROM modules WHERE name=?', (old_name,)).fetchone()
+            if not row:
+                return 'not_found'
+            if old_name == new_name:
+                return 'unchanged'
+            if conn.execute('SELECT 1 FROM modules WHERE name=?', (new_name,)).fetchone():
+                return 'exists'
+            conn.execute('UPDATE modules SET name=?, updated_at=? WHERE id=?', (new_name, now(), row['id']))
+            conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
+                         (row['id'], 'rename', f'模块重命名：{old_name} → {new_name}', now()))
+            conn.commit()
+            return 'ok'
+        finally:
+            conn.close()
+
+def record_module_upload(module_id, version, keeper, log, file):
+    """记录一次真实文件上传并切换当前生效版本。"""
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT * FROM modules WHERE id=?', (module_id,)).fetchone()
+            if not row:
+                return 'not_found'
+            if conn.execute('SELECT 1 FROM versions WHERE module_id=? AND version=?',
+                            (module_id, version)).fetchone():
+                return 'duplicate'
+            now_text = now()
+            effective_keeper = keeper.strip() or row['keeper'] or ''
+            conn.execute('INSERT INTO versions(module_id, version, updated_at, keeper, log, file) VALUES (?,?,?,?,?,?)',
+                         (module_id, version, now_text, effective_keeper, log, file))
+            conn.execute('''UPDATE modules SET keeper=?, updated_at=?, active_version=?, file=?
+                            WHERE id=?''', (effective_keeper, now_text, version, file, module_id))
+            conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
+                         (module_id, 'upload', f"{effective_keeper or '维护人'} 上传 {version} 并覆盖当前文件：{log}", now_text))
+            conn.commit()
+            return 'ok'
+        finally:
+            conn.close()
+
+def record_module_rollback(module_id, previous_version, current_version, keeper, updated_at, file):
+    """记录一键回滚，并将当前生效版本切回上一版。"""
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT id FROM modules WHERE id=?', (module_id,)).fetchone()
+            if not row:
+                return 'not_found'
+            now_text = now()
+            conn.execute('''UPDATE modules SET active_version=?, keeper=?, updated_at=?, file=?
+                            WHERE id=?''', (previous_version, keeper or '', updated_at or now_text, file, module_id))
+            conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
+                         (module_id, 'rollback', f'一键回滚：{current_version} → {previous_version}，已恢复上一版模块文件', now_text))
+            conn.commit()
+            return 'ok'
+        finally:
+            conn.close()
 
 def add_version(name, version, keeper, log, file=''):
     """新增一个版本 + 写入更新日志，并同步模块维护人/更新日期。"""

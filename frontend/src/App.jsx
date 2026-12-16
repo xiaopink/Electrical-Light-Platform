@@ -30,7 +30,7 @@ export default function App() {
         {page === 'fill'
           ? <FillView />
           : selected
-            ? <ModuleDetail name={selected} onBack={() => setSelected(null)} />
+            ? <ModuleDetail name={selected} onBack={() => setSelected(null)} onRename={setSelected} />
             : <ModuleList onSelect={setSelected} />}
         <footer className="foot">
           <span>售前轻量化平台 <b>v{APP_VERSION}</b></span>

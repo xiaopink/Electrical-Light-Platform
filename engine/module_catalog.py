@@ -183,3 +183,25 @@ def load_module_manifest(module_dir, template_dir=None):
                 json.dump(result, f, ensure_ascii=False, indent=2)
             os.replace(tmp, manifest_path)
         return result
+
+
+def patch_manifest_record(module_dir, filename, updates):
+    """原子修改 manifest 中指定文件的记录，返回 (新记录, 旧记录)。"""
+    module_dir = os.path.abspath(module_dir)
+    manifest_path = os.path.join(module_dir, 'manifest.json')
+    with _scan_lock:
+        with open(manifest_path, encoding='utf-8') as f:
+            records = json.load(f)
+        for index, record in enumerate(records):
+            if record.get('文件') != filename:
+                continue
+            old = dict(record)
+            updated = dict(record)
+            updated.update(updates)
+            records[index] = updated
+            tmp = manifest_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(records, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, manifest_path)
+            return dict(updated), old
+    raise KeyError(filename)
