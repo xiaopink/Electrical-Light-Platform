@@ -1,16 +1,50 @@
 /* 业务附加样式（主样式见 index.css） */
 
-/* ---------- 模块库来源切换 ---------- */
-.source-switch { display: inline-flex; gap: 6px; }
-.source-btn {
-  border: 1px solid rgba(255,255,255,.22); background: rgba(255,255,255,.06);
-  color: #dbe7ff; padding: 6px 14px; border-radius: 10px; cursor: pointer; font-size: 13px;
-  transition: all .18s ease; white-space: nowrap;
+/* ---------- 模块库来源切换：顶栏玻璃分段器 ---------- */
+.source-switch {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 3px; border-radius: 999px;
+  background: rgba(5, 16, 43, .34);
+  border: 1px solid rgba(255,255,255,.16);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.08), 0 3px 12px rgba(2,12,38,.2);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
 }
-.source-btn:hover { background: rgba(255,255,255,.14); }
+.source-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 0; background: transparent; color: #bcd0f4;
+  padding: 5px 12px; border-radius: 999px; cursor: pointer;
+  font: inherit; font-size: 12.5px; font-weight: 500; line-height: 1.4; letter-spacing: .2px;
+  transition: color .18s ease, background .18s ease, box-shadow .18s ease;
+  white-space: nowrap;
+}
+.source-btn:hover { color: #fff; background: rgba(255,255,255,.09); }
+.source-btn:focus-visible { outline: 2px solid rgba(125,211,252,.9); outline-offset: 2px; }
 .source-btn.on {
-  background: linear-gradient(135deg, #2563eb, #0d7fea); border-color: rgba(255,255,255,.35);
-  color: #fff; font-weight: 600;
+  color: #12316f; font-weight: 650;
+  background: linear-gradient(180deg, rgba(255,255,255,.98), rgba(226,238,255,.94));
+  box-shadow: 0 2px 8px rgba(2,12,38,.30), inset 0 1px 0 #fff;
+}
+.source-btn.on:hover { background: linear-gradient(180deg, #fff, #eaf3ff); }
+.source-icon { width: 14px; height: 14px; flex: 0 0 auto; opacity: .86; }
+.source-btn.on .source-icon { color: #1d5fd1; opacity: 1; }
+.source-status {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 6px 1px 5px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; letter-spacing: 0; line-height: 1.35;
+  color: #fcd34d; background: rgba(251,191,36,.15);
+  border: 1px solid rgba(251,191,36,.28);
+}
+.status-dot {
+  width: 5px; height: 5px; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 0 2px rgba(251,191,36,.18);
+}
+.source-btn.on .source-status {
+  color: #b45309; background: #fff4dc; border-color: #f0d49a;
+}
+.source-btn.on .status-dot { box-shadow: 0 0 0 2px rgba(180,83,9,.14); }
+.source-btn:not(.on):hover .source-status {
+  background: rgba(251,191,36,.22);
 }
 .source-banner {
   display: flex; align-items: center; gap: 12px; margin: -6px 0 10px;
