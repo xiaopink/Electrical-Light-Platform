@@ -8,8 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import app.database as db
+import app.sources as sources_cfg
 
-app = FastAPI(title="电网标书模块库管理", version="0.7.0")
+app = FastAPI(title="电网标书模块库管理", version="0.8.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
@@ -22,7 +23,7 @@ app.add_middleware(
 @app.on_event("startup")
 def startup():
     db.init_db()
-    _sync_modules_from_directory()
+    _sync_modules_from_directory(sources_cfg.default_source_id())
 
 class VersionIn(BaseModel):
     version: str
@@ -34,9 +35,31 @@ class RenameIn(BaseModel):
     name: str
 
 @app.get("/api/health")
-def health():
-    _sync_modules_from_directory()
-    return {"status": "ok", "modules": len(db.all_modules())}
+def health(source: str = ''):
+    item = sources_cfg.resolve_or_default(source)
+    _sync_modules_from_directory(item['id'])
+    return {
+        "status": "ok",
+        "modules": len(db.all_modules(item['id'])),
+        "source": item['id'],
+        "sources": [{'id': s['id'], 'name': s['name'], 'available': s['available'], 'dir': s['dir']}
+                   for s in sources_cfg.all_sources()],
+    }
+
+
+@app.get("/api/sources")
+def source_list():
+    """列出所有模块库来源及可用状态（网盘未挂载时 available=False）。"""
+    result = []
+    for item in sources_cfg.all_sources():
+        info = {'id': item['id'], 'name': item['name'], 'type': item['type'],
+               'dir': item['dir'], 'available': item['available'],
+               'modules': 0, 'default': item['id'] == sources_cfg.default_source_id()}
+        if item['available']:
+            _sync_modules_from_directory(item['id'])
+            info['modules'] = len(db.all_modules(item['id']))
+        result.append(info)
+    return {'default': sources_cfg.default_source_id(), 'items': result}
 
 def _norm(s: str) -> str:
     """归一化：去空白、去 .docx 后缀、小写（便于比对）。"""
@@ -68,9 +91,10 @@ def _match_score(q: str, field: str) -> float:
 
 
 @app.get("/api/modules")
-def modules(q: str = '', category: str = '', keeper: str = ''):
-    _sync_modules_from_directory()
-    rows = db.all_modules()
+def modules(q: str = '', category: str = '', keeper: str = '', source: str = ''):
+    item = sources_cfg.resolve_or_default(source)
+    _sync_modules_from_directory(item['id'])
+    rows = db.all_modules(item['id'])
     if q:
         qn = _norm(q)
         scored = []
@@ -89,9 +113,10 @@ def modules(q: str = '', category: str = '', keeper: str = ''):
     return {"total": len(rows), "items": rows}
 
 @app.get("/api/modules/categories")
-def categories():
-    _sync_modules_from_directory()
-    rows = db.all_modules()
+def categories(source: str = ''):
+    item = sources_cfg.resolve_or_default(source)
+    _sync_modules_from_directory(item['id'])
+    rows = db.all_modules(item['id'])
     cats = []
     for r in rows:
         if r['category'] and r['category'] not in cats:
@@ -99,9 +124,10 @@ def categories():
     return cats
 
 @app.get("/api/modules/keepers")
-def keepers():
-    _sync_modules_from_directory()
-    rows = db.all_modules()
+def keepers(source: str = ''):
+    item = sources_cfg.resolve_or_default(source)
+    _sync_modules_from_directory(item['id'])
+    rows = db.all_modules(item['id'])
     ks = []
     for r in rows:
         if r['keeper'] and r['keeper'] not in ks:
@@ -109,16 +135,18 @@ def keepers():
     return ks
 
 @app.get("/api/modules/{name}")
-def detail(name: str):
-    d = module_ops.detail_payload(name, MODULE_BACKUP_DIR)
+def detail(name: str, source: str = ''):
+    item = _module_item(source)
+    d = module_ops.detail_payload(name, item['backup'], item['id'])
     if not d:
         raise HTTPException(404, f"模块不存在: {name}")
     return d
 
 @app.patch("/api/modules/{name}/rename")
-def rename_module(name: str, body: RenameIn):
+def rename_module(name: str, body: RenameIn, source: str = ''):
+    item = _module_item(source)
     status, message, d = module_ops.rename_module(
-        DEFAULT_MODULE_DIR, MODULE_BACKUP_DIR, DEFAULT_TEMPLATE_DIR, name, body.name,
+        item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR, name, body.name, item['id'],
     )
     if status == 'invalid':
         raise HTTPException(400, message)
@@ -132,9 +160,10 @@ def rename_module(name: str, body: RenameIn):
 
 @app.post("/api/modules/{name}/versions/upload")
 async def upload_version(
-    name: str, request: Request, version: str = '', keeper: str = '', log: str = '', filename: str = '',
+    name: str, request: Request, version: str = '', keeper: str = '', log: str = '', filename: str = '', source: str = '',
 ):
-    incoming = module_ops.incoming_dir(MODULE_BACKUP_DIR) / f'{uuid.uuid4().hex}.upload'
+    item = _module_item(source)
+    incoming = module_ops.incoming_dir(item['backup']) / f'{uuid.uuid4().hex}.upload'
     total = 0
     try:
         with open(incoming, 'wb') as out:
@@ -148,8 +177,8 @@ async def upload_version(
         if total == 0:
             raise HTTPException(400, '请选择要上传的模块文件')
         status, message, d = module_ops.upload_module_file(
-            DEFAULT_MODULE_DIR, MODULE_BACKUP_DIR, DEFAULT_TEMPLATE_DIR,
-            name, version, keeper, log, incoming, filename,
+            item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR,
+            name, version, keeper, log, incoming, filename, item['id'],
         )
     finally:
         if incoming.exists():
@@ -163,9 +192,10 @@ async def upload_version(
     return d
 
 @app.post("/api/modules/{name}/rollback")
-def rollback_module(name: str):
+def rollback_module(name: str, source: str = ''):
+    item = _module_item(source)
     status, message, d = module_ops.rollback_module(
-        DEFAULT_MODULE_DIR, MODULE_BACKUP_DIR, DEFAULT_TEMPLATE_DIR, name,
+        item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR, name, item['id'],
     )
     if status == 'not_found':
         raise HTTPException(404, message)
@@ -176,21 +206,22 @@ def rollback_module(name: str):
     return d
 
 @app.get("/api/modules/{name}/thumbnail")
-def module_thumbnail(name: str):
-    _sync_modules_from_directory()
-    module = next((row for row in db.all_modules() if row['name'] == name), None)
+def module_thumbnail(name: str, source: str = ''):
+    item = _module_item(source)
+    _sync_modules_from_directory(item['id'])
+    module = next((row for row in db.all_modules(item['id']) if row['name'] == name), None)
     if not module:
         raise HTTPException(404, f"模块不存在: {name}")
     try:
-        path = module_ops.module_thumbnail(DEFAULT_MODULE_DIR, THUMBNAIL_DIR, module)
+        path = module_ops.module_thumbnail(item['dir'], os.path.join(THUMBNAIL_DIR, item['id']), module)
     except Exception as exc:
         raise HTTPException(503, f'缩略图暂不可用: {exc}')
     return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'no-store'})
 
 @app.post("/api/modules/{name}/versions")
-def add_version(name: str, body: VersionIn):
+def add_version(name: str, body: VersionIn, source: str = ''):
     try:
-        db.add_version(name, body.version, body.keeper, body.log, body.file)
+        db.add_version(name, body.version, body.keeper, body.log, body.file, sources_cfg.resolve_or_default(source)['id'])
     except KeyError:
         raise HTTPException(404, f"模块不存在: {name}")
     return {"ok": True, "name": name, "version": body.version}
@@ -209,15 +240,28 @@ DEFAULT_MODULE_DIR = str(pathlib.Path(ROOT) / '模块库_demo')
 MODULE_BACKUP_DIR = str(pathlib.Path(ROOT) / '模块库备份')
 THUMBNAIL_DIR = str(pathlib.Path(MODULE_BACKUP_DIR) / '缩略图')
 
-def _sync_modules_from_directory():
-    """以模块库_demo 实际 .docx 文件为准，自动同步 manifest 与 SQLite。"""
+def _sync_modules_from_directory(source=None):
+    """以指定来源目录实际 .docx 文件为准，自动同步 manifest 与 SQLite。"""
+    item = sources_cfg.resolve_or_default(source)
+    if not item['available']:
+        return None
     with module_ops.ADMIN_LOCK:
         try:
-            records = load_module_catalog(DEFAULT_MODULE_DIR, template_dir=DEFAULT_TEMPLATE_DIR)
-            return db.sync_modules(records)
+            records = load_module_catalog(item['dir'], template_dir=DEFAULT_TEMPLATE_DIR)
+            return db.sync_modules(records, item['id'])
         except Exception as exc:
-            print(f"[modules] 模块库目录同步失败: {exc}", file=_sys.stderr)
+            print(f"[modules] 模块库目录同步失败({item['id']}): {exc}", file=_sys.stderr)
             return None
+
+
+def _module_item(source):
+    """解析来源参数；未知来源直接 400。"""
+    item = sources_cfg.resolve(source)
+    if item is None:
+        raise HTTPException(400, f"未知模块库来源: {source}")
+    if not item['available']:
+        raise HTTPException(503, f"模块库不可用：{item['name']}（目录不可访问，请检查网盘是否已连接）")
+    return item
 
 class FillIn(BaseModel):
     template: str                    # 模板 .docx 路径
@@ -225,12 +269,14 @@ class FillIn(BaseModel):
     module_dir: str = DEFAULT_MODULE_DIR
     out_dir: str = str(pathlib.Path(ROOT) / 'outputs')
     modules: list[str] | None = None  # None=使用全部模块；列表=仅使用勾选模块
+    source: str = ''                 # 模块库来源（local/cloud）；留空=默认来源
 
 class BatchIn(BaseModel):
     templates: list[str]
     module_dir: str = DEFAULT_MODULE_DIR
     out_dir: str = str(pathlib.Path(ROOT) / 'outputs')
     modules: list[str] | None = None
+    source: str = ''
 
 def _derive_tags(templates):
     """批量任务的 tag 从文件名自动推导（优先取“包05”这样的包号），冲突时加序号。"""
@@ -275,9 +321,10 @@ def fill_history():
 def fill(body: FillIn):
     if not os.path.isfile(body.template):
         raise HTTPException(404, f"模板不存在: {body.template}")
+    item = sources_cfg.resolve_or_default(body.source)
     tag = body.tag.strip() or _derive_tags([body.template])[0]
     modules = _normalize_modules(body.modules)
-    job = filljobs.start(body.template, body.module_dir, body.out_dir, tag, modules=modules)
+    job = filljobs.start(body.template, item['dir'], body.out_dir, tag, modules=modules, source=item['id'])
     return job
 
 @app.post("/api/fill/batch")
@@ -285,13 +332,14 @@ def fill_batch(body: BatchIn):
     templates = [t for t in body.templates if t]
     if not templates:
         raise HTTPException(400, "未选择模板")
+    item = sources_cfg.resolve_or_default(body.source)
     for t in templates:
         if not os.path.isfile(t):
             raise HTTPException(404, f"模板不存在: {t}")
     modules = _normalize_modules(body.modules)
     jobs = []
     for t, tag in zip(templates, _derive_tags(templates)):
-        jobs.append(filljobs.start(t, body.module_dir, body.out_dir, tag, modules=modules))
+        jobs.append(filljobs.start(t, item['dir'], body.out_dir, tag, modules=modules, source=item['id']))
     return {"jobs": jobs}
 
 @app.post("/api/fill/{job_id}/cancel")

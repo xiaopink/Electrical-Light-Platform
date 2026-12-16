@@ -63,8 +63,8 @@ def rollback_info(backup_root, module_id):
         return None
 
 
-def detail_payload(name, backup_root):
-    detail = db.module_detail(name)
+def detail_payload(name, backup_root, source='local'):
+    detail = db.module_detail(name, source)
     if detail:
         detail['rollback'] = rollback_info(backup_root, detail['module']['id'])
     return detail
@@ -81,17 +81,17 @@ def _clean_name(value):
     return name
 
 
-def rename_module(module_dir, backup_root, template_dir, old_name, new_name):
+def rename_module(module_dir, backup_root, template_dir, old_name, new_name, source='local'):
     try:
         new_name = _clean_name(new_name)
     except ValueError as exc:
         return 'invalid', str(exc), None
     with ADMIN_LOCK:
-        detail = db.module_detail(old_name)
+        detail = db.module_detail(old_name, source)
         if not detail:
             return 'not_found', '模块不存在', None
         if new_name == old_name:
-            return 'unchanged', '', detail_payload(old_name, backup_root)
+            return 'unchanged', '', detail_payload(old_name, backup_root, source)
         module = detail['module']
         load_module_manifest(module_dir, template_dir=template_dir)
         updates = {
@@ -103,7 +103,7 @@ def rename_module(module_dir, backup_root, template_dir, old_name, new_name):
             _, old_record = patch_manifest_record(module_dir, module['file'], updates)
         except KeyError:
             return 'missing_file', '模块文件不存在，无法修改名称', None
-        status = db.rename_module(old_name, new_name)
+        status = db.rename_module(old_name, new_name, source)
         if status not in ('ok', 'unchanged'):
             patch_manifest_record(module_dir, module['file'], {
                 '模块名称': old_record.get('模块名称', old_name),
@@ -113,8 +113,8 @@ def rename_module(module_dir, backup_root, template_dir, old_name, new_name):
             message = '已存在同名模块' if status == 'exists' else '模块不存在'
             return status, message, None
         records = load_module_manifest(module_dir, template_dir=template_dir)
-        db.sync_modules(records)
-        return 'ok', '', detail_payload(new_name, backup_root)
+        db.sync_modules(records, source)
+        return 'ok', '', detail_payload(new_name, backup_root, source)
 
 
 def _validated_docx(path, original_name):
@@ -133,7 +133,7 @@ def _validated_docx(path, original_name):
 
 
 def upload_module_file(module_dir, backup_root, template_dir, name, version, keeper, log,
-                       incoming_path, original_name):
+                       incoming_path, original_name, source='local'):
     version = str(version or '').strip()
     keeper = str(keeper or '').strip()
     log = str(log or '').strip()
@@ -144,7 +144,7 @@ def upload_module_file(module_dir, backup_root, template_dir, name, version, kee
         return 'invalid', error, None
 
     with ADMIN_LOCK:
-        detail = db.module_detail(name)
+        detail = db.module_detail(name, source)
         if not detail:
             return 'not_found', '模块不存在', None
         module = detail['module']
@@ -153,6 +153,8 @@ def upload_module_file(module_dir, backup_root, template_dir, name, version, kee
         current = Path(module_dir) / module['file']
         if not current.exists():
             return 'missing_file', '当前模块文件不存在', None
+        if not os.access(Path(module_dir), os.W_OK):
+            return 'missing_file', '当前模块库目录不可写（网盘未连接或无写入权限）', None
         effective_keeper = keeper or module.get('keeper') or ''
         folder = Path(backup_root) / str(module['id'])
         folder.mkdir(parents=True, exist_ok=True)
@@ -179,7 +181,7 @@ def upload_module_file(module_dir, backup_root, template_dir, name, version, kee
                 '维护人': effective_keeper,
             })
             records = load_module_manifest(module_dir, template_dir=template_dir)
-            db.sync_modules(records)
+            db.sync_modules(records, source)
             status = db.record_module_upload(module['id'], version, effective_keeper, log, module['file'])
             if status != 'ok':
                 raise RuntimeError('版本记录写入失败')
@@ -190,15 +192,15 @@ def upload_module_file(module_dir, backup_root, template_dir, name, version, kee
                 '维护人': module.get('keeper') or '',
             })
             records = load_module_manifest(module_dir, template_dir=template_dir)
-            db.sync_modules(records)
+            db.sync_modules(records, source)
             shutil.rmtree(folder, ignore_errors=True)
             raise
-        return 'ok', '', detail_payload(name, backup_root)
+        return 'ok', '', detail_payload(name, backup_root, source)
 
 
-def rollback_module(module_dir, backup_root, template_dir, name):
+def rollback_module(module_dir, backup_root, template_dir, name, source='local'):
     with ADMIN_LOCK:
-        detail = db.module_detail(name)
+        detail = db.module_detail(name, source)
         if not detail:
             return 'not_found', '模块不存在', None
         module = detail['module']
@@ -225,7 +227,7 @@ def rollback_module(module_dir, backup_root, template_dir, name):
                 '维护人': meta.get('previous_keeper') or '',
             })
             records = load_module_manifest(module_dir, template_dir=template_dir)
-            db.sync_modules(records)
+            db.sync_modules(records, source)
             status = db.record_module_rollback(
                 module['id'],
                 meta.get('previous_version') or 'v1',
@@ -244,10 +246,10 @@ def rollback_module(module_dir, backup_root, template_dir, name):
                 '维护人': module.get('keeper') or '',
             })
             records = load_module_manifest(module_dir, template_dir=template_dir)
-            db.sync_modules(records)
+            db.sync_modules(records, source)
             raise
         shutil.rmtree(folder, ignore_errors=True)
-        return 'ok', '', detail_payload(name, backup_root)
+        return 'ok', '', detail_payload(name, backup_root, source)
 
 
 def module_thumbnail(module_dir, thumbnail_root, module):

@@ -1,1 +1,19 @@
 /* 业务附加样式（主样式见 index.css） */
+
+/* ---------- 模块库来源切换 ---------- */
+.source-switch { display: inline-flex; gap: 6px; }
+.source-btn {
+  border: 1px solid rgba(255,255,255,.22); background: rgba(255,255,255,.06);
+  color: #dbe7ff; padding: 6px 14px; border-radius: 10px; cursor: pointer; font-size: 13px;
+  transition: all .18s ease; white-space: nowrap;
+}
+.source-btn:hover { background: rgba(255,255,255,.14); }
+.source-btn.on {
+  background: linear-gradient(135deg, #2563eb, #0d7fea); border-color: rgba(255,255,255,.35);
+  color: #fff; font-weight: 600;
+}
+.source-banner {
+  display: flex; align-items: center; gap: 12px; margin: -6px 0 10px;
+  padding-bottom: 10px; border-bottom: 1px dashed var(--line); font-size: 14px; color: #14317a;
+}
+.source-offline { color: #b45309; font-size: 12.5px; }

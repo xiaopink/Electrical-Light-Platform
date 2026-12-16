@@ -14,7 +14,7 @@ const splitAction = text => {
   return idx > 0 && idx <= 8 ? [value.slice(0, idx), value.slice(idx + 1)] : ['自动改动', value]
 }
 
-export default function FillView() {
+export default function FillView({ source = '' }) {
   const [dir, setDir] = useState('')
   const [tpls, setTpls] = useState({ dir: '', exists: false, items: [] })
   const [selected, setSelected] = useState([])
@@ -83,7 +83,7 @@ export default function FillView() {
     const loadModules = () => {
       if (inFlight) return
       inFlight = true
-      fetch(`${API}/modules`, { cache: 'no-store' })
+      fetch(`${API}/modules?source=${encodeURIComponent(source)}`, { cache: 'no-store' })
         .then(r => {
           if (!r.ok) throw new Error(String(r.status))
           return r.json()
@@ -111,7 +111,7 @@ export default function FillView() {
       window.removeEventListener('focus', onFocus)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [])
+  }, [source])
 
   const scan = async d => {
     const params = new URLSearchParams()
@@ -143,7 +143,7 @@ export default function FillView() {
       const r = await fetch(`${API}/fill/batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ templates: selected, modules: selectedModules, out_dir: 'outputs' }),
+        body: JSON.stringify({ templates: selected, modules: selectedModules, out_dir: 'outputs', source }),
       })
       const j = await r.json()
       if (!r.ok) { setMsg('启动失败：' + (j.detail || JSON.stringify(j))); return }
@@ -287,7 +287,7 @@ export default function FillView() {
             <button className="icon-btn" onClick={() => updateModuleSelection([])}>全不选</button>
           </div>
           {modules.length === 0
-            ? <span className="muted">暂无可用模块</span>
+            ? <span className="muted">{source === 'cloud' ? '网盘模块库未连接或为空——请连上网盘后切换使用' : '暂无可用模块'}</span>
             : (
               <div className="module-grid">
                 {moduleGroups.map(group => {

@@ -3,7 +3,7 @@ import { formatFileSize } from '../fileSize'
 
 const API = '/api'
 
-export default function ModuleList({ onSelect }) {
+export default function ModuleList({ source = '', sourceName = '模块库', sourceAvailable = true, onSelect }) {
   const [data, setData] = useState({ total: 0, items: [] })
   const [categories, setCategories] = useState([])
   const [keepers, setKeepers] = useState([])
@@ -15,6 +15,7 @@ export default function ModuleList({ onSelect }) {
     let cancelled = false
     let inFlight = false
     const p = new URLSearchParams()
+    if (source) p.set('source', source)
     if (q) p.set('q', q)
     if (cat) p.set('category', cat)
     if (keeper) p.set('keeper', keeper)
@@ -45,13 +46,17 @@ export default function ModuleList({ onSelect }) {
       window.removeEventListener('focus', onFocus)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [q, cat, keeper])
+  }, [q, cat, keeper, source])
 
   const sum = { words: data.items.reduce((a, x) => a + (x.words || 0), 0), images: data.items.reduce((a, x) => a + (x.images || 0), 0), size: data.items.reduce((a, x) => a + (x.size_kb || 0), 0) }
 
   return (
     <div>
       <div className="card glass-top">
+        <div className="source-banner">
+          <b>{sourceName}</b>
+          {sourceAvailable === false && <span className="source-offline">🔌 当前来源不可访问（网盘未连接）——已展示最近一次同步结果或空列表</span>}
+        </div>
         <div className="filters">
           <input placeholder="搜索模块名称…" value={q} onChange={e => setQ(e.target.value)} style={{ width: 260 }} />
           <select value={cat} onChange={e => setCat(e.target.value)}>

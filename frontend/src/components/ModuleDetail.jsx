@@ -3,7 +3,7 @@ import { formatFileSize } from '../fileSize'
 
 const API = '/api'
 
-export default function ModuleDetail({ name, onBack, onRename }) {
+export default function ModuleDetail({ name, source = '', onBack, onRename }) {
   const [d, setD] = useState(null)
   const [form, setForm] = useState({ version: '', keeper: '', log: '' })
   const [file, setFile] = useState(null)
@@ -18,7 +18,7 @@ export default function ModuleDetail({ name, onBack, onRename }) {
 
   useEffect(() => {
     let cancelled = false
-    fetch(`${API}/modules/${encodeURIComponent(name)}`)
+    fetch(`${API}/modules/${encodeURIComponent(name)}?source=${encodeURIComponent(source)}`)
       .then(r => r.json())
       .then(data => {
         if (cancelled) return
@@ -27,14 +27,14 @@ export default function ModuleDetail({ name, onBack, onRename }) {
         setZoom(false)
       })
     return () => { cancelled = true }
-  }, [name])
+  }, [name, source])
 
   const rename = async e => {
     e.preventDefault()
     if (!newName.trim()) { setMsg('请输入新的模块名称'); return }
     setBusy(true); setMsg(''); setNotice('')
     try {
-      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rename`, {
+      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rename?source=${encodeURIComponent(source)}`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: newName.trim() }),
       })
@@ -61,7 +61,7 @@ export default function ModuleDetail({ name, onBack, onRename }) {
       const params = new URLSearchParams({
         version: form.version.trim(), keeper: form.keeper.trim(), log: form.log.trim(), filename: file.name,
       })
-      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/versions/upload?${params}`, {
+      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/versions/upload?${params}&source=${encodeURIComponent(source)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
         body: file,
@@ -86,7 +86,7 @@ export default function ModuleDetail({ name, onBack, onRename }) {
     if (!window.confirm(`确定回滚到 ${target.version} 吗？\n当前上传的文件会被上一版覆盖，回滚备份仅保留一轮。`)) return
     setBusy(true); setMsg(''); setNotice('')
     try {
-      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rollback`, { method: 'POST' })
+      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rollback?source=${encodeURIComponent(source)}`, { method: 'POST' })
       const data = await r.json()
       if (!r.ok) throw new Error(data.detail || String(r.status))
       setD(data)
@@ -101,7 +101,7 @@ export default function ModuleDetail({ name, onBack, onRename }) {
   if (!d) return <div className="card glass-top">加载中…</div>
   const m = d.module
   const thumbKey = `${m.active_version}-${m.file}-${m.size_kb}-${m.updated_at}`
-  const thumbUrl = `${API}/modules/${encodeURIComponent(m.name)}/thumbnail?v=${encodeURIComponent(thumbKey)}`
+  const thumbUrl = `${API}/modules/${encodeURIComponent(m.name)}/thumbnail?source=${encodeURIComponent(source)}&v=${encodeURIComponent(thumbKey)}`
 
   return (
     <div>

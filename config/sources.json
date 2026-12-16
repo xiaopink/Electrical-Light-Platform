@@ -1,0 +1,19 @@
+{
+  "default": "local",
+  "sources": [
+    {
+      "id": "local",
+      "name": "本地模块库",
+      "type": "local",
+      "dir": "模块库_demo",
+      "backup": "模块库备份"
+    },
+    {
+      "id": "cloud",
+      "name": "网盘模块库",
+      "type": "local",
+      "dir": "/Volumes/电网业务线/G 电网轻量化平台开发/自动化投标管理平台/模块库",
+      "backup": "/Volumes/电网业务线/G 电网轻量化平台开发/自动化投标管理平台/模块库备份"
+    }
+  ]
+}

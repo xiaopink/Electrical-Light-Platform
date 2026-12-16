@@ -5,10 +5,11 @@ from datetime import datetime
 DB_PATH = os.path.join(os.path.dirname(__file__), '..', 'data', 'platform.db')
 _lock = threading.Lock()
 
-SCHEMA = """
+SCHEMA_MODULES = """
 CREATE TABLE IF NOT EXISTS modules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL,            -- 模块名称（H1 大章）
+    source TEXT NOT NULL DEFAULT 'local', -- 模块库来源：local / cloud
+    name TEXT NOT NULL,                   -- 模块名称（H1 大章）
     category TEXT,                        -- 分类
     file TEXT,                            -- 模块文件（.docx）
     size_kb REAL,                         -- 大小 KB
@@ -21,8 +22,12 @@ CREATE TABLE IF NOT EXISTS modules (
     sort_order INTEGER DEFAULT 9999,       -- 模板章节顺序
     match_title TEXT DEFAULT '',           -- 对应的模板章节标题
     active_version TEXT DEFAULT 'v1',      -- 当前生效版本
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    UNIQUE(source, name)
 );
+"""
+
+SCHEMA_OTHER = """
 CREATE TABLE IF NOT EXISTS versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     module_id INTEGER NOT NULL REFERENCES modules(id),
@@ -49,10 +54,33 @@ def get_conn():
 
 def init_db():
     conn = get_conn()
-    conn.executescript(SCHEMA)
     cols = {row[1] for row in conn.execute('PRAGMA table_info(modules)').fetchall()}
-    if 'sort_order' not in cols:
-        conn.execute('ALTER TABLE modules ADD COLUMN sort_order INTEGER DEFAULT 9999')
+    if not cols:
+        conn.executescript(SCHEMA_MODULES)
+    elif 'source' not in cols:
+        # 迁移旧库：modules 增加 source 维度，(source, name) 唯一；沿用原 id 保证版本/日志外键不丢
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute('ALTER TABLE modules RENAME TO modules_legacy')
+        conn.executescript(SCHEMA_MODULES)
+        legacy_cols = {row[1] for row in conn.execute('PRAGMA table_info(modules_legacy)').fetchall()}
+        common = ['name', 'category', 'file', 'size_kb', 'words', 'images', 'tables',
+                  'keeper', 'updated_at', 'summary']
+        if 'sort_order' in legacy_cols:
+            common.append('sort_order')
+        common_list = ', '.join(common)
+        base = ['id'] + common
+        match_title_expr = 'match_title' if 'match_title' in legacy_cols else "''"
+        active_version_expr = 'active_version' if 'active_version' in legacy_cols else "'v1'"
+        conn.execute(f"INSERT INTO modules({', '.join(base)}, source, match_title, active_version, created_at) "
+                     f"SELECT {', '.join(base)}, 'local', "
+                     f"{match_title_expr}, {active_version_expr}, created_at "
+                     f"FROM modules_legacy")
+        conn.execute('DROP TABLE modules_legacy')
+        conn.execute("PRAGMA foreign_keys=ON")
+    else:
+        conn.executescript(SCHEMA_MODULES)
+    conn.executescript(SCHEMA_OTHER)
+    cols = {row[1] for row in conn.execute('PRAGMA table_info(modules)').fetchall()}
     if 'match_title' not in cols:
         conn.execute("ALTER TABLE modules ADD COLUMN match_title TEXT DEFAULT ''")
     if 'active_version' not in cols:
@@ -62,12 +90,12 @@ def init_db():
 def now():
     return datetime.now().strftime('%Y-%m-%d %H:%M')
 
-def upsert_module(rec):
+def upsert_module(rec, source='local'):
     """从 manifest 记录入库；存在则更新元数据，不存在则新建并写初始版本。"""
     with _lock:
         conn = get_conn()
         try:
-            row = conn.execute('SELECT id FROM modules WHERE name=?', (rec['name'],)).fetchone()
+            row = conn.execute('SELECT id FROM modules WHERE source=? AND name=?', (source, rec['name'])).fetchone()
             if row:
                 conn.execute('''UPDATE modules SET category=?, file=?, size_kb=?, words=?,
                                 images=?, tables=?, keeper=?, updated_at=?, summary=?
@@ -78,10 +106,10 @@ def upsert_module(rec):
                               row['id']))
                 mid = row['id']
             else:
-                cur = conn.execute('''INSERT INTO modules(name, category, file, size_kb, words, images,
+                cur = conn.execute('''INSERT INTO modules(source, name, category, file, size_kb, words, images,
                                     tables, keeper, updated_at, summary, created_at)
-                                     VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-                                  (rec['name'], rec.get('category',''), rec.get('file',''),
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                                  (source, rec['name'], rec.get('category',''), rec.get('file',''),
                                    rec.get('size_kb',0), rec.get('words',0), rec.get('images',0),
                                    rec.get('tables',0), rec.get('keeper',''), rec.get('updated_at',''),
                                    rec.get('summary',''), now()))
@@ -97,7 +125,7 @@ def upsert_module(rec):
         finally:
             conn.close()
 
-def seed_from_manifest(manifest_path):
+def seed_from_manifest(manifest_path, source='local'):
     """从 manifest.json 批量入库（幂等）。"""
     data = json.load(open(manifest_path, encoding='utf-8'))
     mids = []
@@ -107,18 +135,18 @@ def seed_from_manifest(manifest_path):
             'size_kb': x.get('大小KB', 0), 'words': x.get('字数', 0), 'images': x.get('图片', 0),
             'tables': x.get('表格', 0), 'keeper': x.get('维护人',''), 'updated_at': x.get('更新日期',''),
             'summary': x.get('概要',''), 'log': x.get('更新日志',''),
-        })
+        }, source)
         mids.append(mid)
     return mids
 
-def sync_modules(records):
+def sync_modules(records, source='local'):
     """以目录扫描结果为准同步 modules；新增/更新/移除均在单事务内完成。"""
     if not records:
         return {'added': 0, 'updated': 0, 'removed': 0}
     with _lock:
         conn = get_conn()
         try:
-            rows = conn.execute('SELECT * FROM modules ORDER BY id').fetchall()
+            rows = conn.execute('SELECT * FROM modules WHERE source=? ORDER BY id', (source,)).fetchall()
             existing = {row['name']: dict(row) for row in rows}
             seen = set()
             added = updated = removed = 0
@@ -149,10 +177,10 @@ def sync_modules(records):
                                         WHERE id=?''', values + (old['id'],))
                         updated += 1
                     continue
-                cur = conn.execute('''INSERT INTO modules(name, category, file, size_kb, words, images,
+                cur = conn.execute('''INSERT INTO modules(source, name, category, file, size_kb, words, images,
                                     tables, keeper, updated_at, summary, sort_order, match_title, created_at)
-                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                                   (name,) + values + (now(),))
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                                   (source, name) + values + (now(),))
                 conn.execute('''INSERT INTO versions(module_id, version, updated_at, keeper, log, file)
                                VALUES (?,?,?,?,?,?)''',
                              (cur.lastrowid, 'v1', rec.get('更新日期', ''), rec.get('维护人', ''),
@@ -172,15 +200,15 @@ def sync_modules(records):
         finally:
             conn.close()
 
-def all_modules():
+def all_modules(source='local'):
     conn = get_conn()
-    rows = conn.execute('SELECT * FROM modules ORDER BY sort_order, id').fetchall()
+    rows = conn.execute('SELECT * FROM modules WHERE source=? ORDER BY sort_order, id', (source,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
-def module_detail(name):
+def module_detail(name, source='local'):
     conn = get_conn()
-    row = conn.execute('SELECT * FROM modules WHERE name=?', (name,)).fetchone()
+    row = conn.execute('SELECT * FROM modules WHERE source=? AND name=?', (source, name)).fetchone()
     if not row:
         conn.close(); return None
     vers = conn.execute('SELECT * FROM versions WHERE module_id=? ORDER BY id DESC', (row['id'],)).fetchall()
@@ -193,17 +221,17 @@ def module_detail(name):
         versions.append(version)
     return {'module': dict(row), 'versions': versions, 'logs': [dict(l) for l in logs]}
 
-def rename_module(old_name, new_name):
+def rename_module(old_name, new_name, source='local'):
     """修改模块显示名称；保留模块 ID、版本历史和文件关联。"""
     with _lock:
         conn = get_conn()
         try:
-            row = conn.execute('SELECT * FROM modules WHERE name=?', (old_name,)).fetchone()
+            row = conn.execute('SELECT * FROM modules WHERE source=? AND name=?', (source, old_name)).fetchone()
             if not row:
                 return 'not_found'
             if old_name == new_name:
                 return 'unchanged'
-            if conn.execute('SELECT 1 FROM modules WHERE name=?', (new_name,)).fetchone():
+            if conn.execute('SELECT 1 FROM modules WHERE source=? AND name=?', (source, new_name)).fetchone():
                 return 'exists'
             conn.execute('UPDATE modules SET name=?, updated_at=? WHERE id=?', (new_name, now(), row['id']))
             conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
@@ -255,12 +283,12 @@ def record_module_rollback(module_id, previous_version, current_version, keeper,
         finally:
             conn.close()
 
-def add_version(name, version, keeper, log, file=''):
+def add_version(name, version, keeper, log, file='', source='local'):
     """新增一个版本 + 写入更新日志，并同步模块维护人/更新日期。"""
     with _lock:
         conn = get_conn()
         try:
-            row = conn.execute('SELECT id FROM modules WHERE name=?', (name,)).fetchone()
+            row = conn.execute('SELECT id FROM modules WHERE source=? AND name=?', (source, name)).fetchone()
             if not row:
                 conn.close(); raise KeyError(name)
             conn.execute('INSERT INTO versions(module_id, version, updated_at, keeper, log, file) VALUES (?,?,?,?,?,?)',
