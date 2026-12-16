@@ -10,7 +10,7 @@ from pydantic import BaseModel
 import app.database as db
 import app.sources as sources_cfg
 
-app = FastAPI(title="电网标书模块库管理", version="0.8.1")
+app = FastAPI(title="电网标书模块库管理", version="0.9.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
@@ -133,6 +133,54 @@ def keepers(source: str = ''):
         if r['keeper'] and r['keeper'] not in ks:
             ks.append(r['keeper'])
     return ks
+
+@app.post("/api/modules")
+async def create_module(
+    request: Request, name: str = '', category: str = '', keeper: str = '', summary: str = '',
+    filename: str = '', source: str = '',
+):
+    item = _module_item(source)
+    incoming = module_ops.incoming_dir(item['backup']) / f'{uuid.uuid4().hex}.upload'
+    total = 0
+    try:
+        with open(incoming, 'wb') as out:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    raise HTTPException(413, '模块文件不能超过 512 MB')
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(400, '请选择要上传的模块文件')
+        status, message, d = module_ops.add_module(
+            item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR,
+            name, category, keeper, summary, incoming, filename, item['id'],
+        )
+    finally:
+        if incoming.exists():
+            incoming.unlink()
+    if status == 'invalid':
+        raise HTTPException(400, message)
+    if status in ('exists', 'missing_file'):
+        raise HTTPException(409, message)
+    if status == 'error':
+        raise HTTPException(500, message)
+    return d
+
+@app.delete("/api/modules/{name}")
+def delete_module(name: str, source: str = ''):
+    item = _module_item(source)
+    status, message, data = module_ops.delete_module(
+        item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR, THUMBNAIL_DIR, name, item['id'],
+    )
+    if status == 'not_found':
+        raise HTTPException(404, message)
+    if status == 'missing_file':
+        raise HTTPException(409, message)
+    if status == 'error':
+        raise HTTPException(500, message)
+    return {'ok': True, **data}
 
 @app.get("/api/modules/{name}")
 def detail(name: str, source: str = ''):

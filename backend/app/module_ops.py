@@ -1,6 +1,7 @@
-"""模块管理操作：重命名、上传覆盖、单步回滚和文档首页缩略图。"""
+"""模块管理操作：手动新增/删除、重命名、上传覆盖、单步回滚和文档首页缩略图。"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ from pathlib import Path
 from docx import Document
 
 import app.database as db
-from engine.module_catalog import load_module_manifest, patch_manifest_record
+from engine.module_catalog import load_module_manifest, patch_manifest_record, remove_manifest_record
 
 
 ADMIN_LOCK = threading.RLock()
@@ -79,6 +80,114 @@ def _clean_name(value):
     if any(ch in name for ch in '\r\n\t/\\') or any(ord(ch) < 32 for ch in name):
         raise ValueError('模块名称包含不支持的字符')
     return name
+
+
+def _clean_short_text(value, label, max_len):
+    text = str(value or '').strip()
+    if len(text) > max_len:
+        raise ValueError(f'{label}不能超过 {max_len} 个字')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f'{label}包含不支持的字符')
+    return text
+
+
+def _clean_summary(value):
+    text = str(value or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+    if len(text) > 1000:
+        raise ValueError('概要不能超过 1000 个字')
+    if any((ord(ch) < 32 and ch not in '\n\t') or ord(ch) == 127 for ch in text):
+        raise ValueError('概要包含不支持的字符')
+    return text
+
+
+def _clean_filename(original_name):
+    name = Path(str(original_name or '').replace('\\', '/')).name.strip()
+    if not name.lower().endswith('.docx'):
+        raise ValueError('仅支持上传 .docx 模块文件')
+    if name.startswith(('~$', '.')):
+        raise ValueError('模块文件名不能以 . 或 ~$ 开头')
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name[:-5]).strip(' .')
+    if not stem:
+        raise ValueError('模块文件名不能为空')
+    return f'{stem}.docx'
+
+
+def add_module(module_dir, backup_root, template_dir, name, category, keeper, summary,
+               incoming_path, original_name, source='local'):
+    """手动新增模块：上传 .docx 到当前模块库并写入 manifest / SQLite。"""
+    try:
+        name = _clean_name(name)
+        filename = _clean_filename(original_name)
+        category = _clean_short_text(category, '分类', 40) or '待分类'
+        keeper = _clean_short_text(keeper, '维护人', 40) or '待指定'
+        summary = _clean_summary(summary)
+    except ValueError as exc:
+        return 'invalid', str(exc), None
+    error = _validated_docx(incoming_path, original_name)
+    if error:
+        return 'invalid', error, None
+
+    with ADMIN_LOCK:
+        directory = Path(module_dir)
+        if not directory.is_dir():
+            return 'missing_file', '模块库目录不存在', None
+        if not os.access(directory, os.W_OK):
+            return 'missing_file', '当前模块库目录不可写（网盘未连接或无写入权限）', None
+        manifest_path = directory / 'manifest.json'
+        try:
+            old_manifest = manifest_path.read_bytes() if manifest_path.exists() else None
+        except OSError as exc:
+            return 'error', f'无法读取模块清单：{exc}', None
+
+        records = load_module_manifest(module_dir, template_dir=template_dir)
+        if any(record.get('模块名称') == name for record in records) or db.module_detail(name, source):
+            return 'exists', f'已存在同名模块：{name}', None
+        target = directory / filename
+        if target.exists():
+            return 'exists', f'已存在同名模块文件：{filename}', None
+
+        temp_target = directory / f'.{target.stem}.{uuid.uuid4().hex[:8]}.upload'
+        try:
+            shutil.copyfile(incoming_path, temp_target)
+            os.chmod(temp_target, 0o644)
+            os.replace(temp_target, target)
+            load_module_manifest(module_dir, template_dir=template_dir)
+            updates = {
+                '模块名称': name,
+                '分类': category,
+                '维护人': keeper,
+                '更新日期': _today(),
+            }
+            if summary:
+                updates['概要'] = summary
+            patch_manifest_record(module_dir, filename, updates)
+            records = load_module_manifest(module_dir, template_dir=template_dir)
+            db.sync_modules(records, source)
+            db.mark_module_created(name, source, keeper, filename)
+        except Exception as exc:
+            if temp_target.exists():
+                try:
+                    temp_target.unlink()
+                except OSError:
+                    pass
+            if target.exists():
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+            try:
+                if old_manifest is None:
+                    manifest_path.unlink(missing_ok=True)
+                else:
+                    manifest_path.write_bytes(old_manifest)
+                restored = load_module_manifest(module_dir, template_dir=template_dir)
+                if restored:
+                    db.sync_modules(restored, source)
+                db.delete_module(name, source)
+            except Exception:
+                pass
+            return 'error', f'新增模块失败：{exc}', None
+        return 'ok', '', detail_payload(name, backup_root, source)
 
 
 def rename_module(module_dir, backup_root, template_dir, old_name, new_name, source='local'):
@@ -250,6 +359,73 @@ def rollback_module(module_dir, backup_root, template_dir, name, source='local')
             raise
         shutil.rmtree(folder, ignore_errors=True)
         return 'ok', '', detail_payload(name, backup_root, source)
+
+
+def delete_module(module_dir, backup_root, template_dir, thumbnail_root, name, source='local'):
+    """删除模块：归档文件到备份目录，并移除目录文件、manifest 记录与 SQLite 数据。"""
+    with ADMIN_LOCK:
+        detail = db.module_detail(name, source)
+        if not detail:
+            return 'not_found', '模块不存在', None
+        module = detail['module']
+        filename = str(module.get('file') or '')
+        if not filename:
+            return 'missing_file', '模块缺少文件记录，无法删除', None
+        directory = Path(module_dir)
+        target = directory / filename
+        manifest_path = directory / 'manifest.json'
+        if not target.exists():
+            return 'missing_file', '模块文件不存在，请刷新后重试', None
+        if not os.access(directory, os.W_OK):
+            return 'missing_file', '当前模块库目录不可写（网盘未连接或无写入权限）', None
+        try:
+            old_manifest = manifest_path.read_bytes() if manifest_path.exists() else None
+        except OSError as exc:
+            return 'error', f'无法读取模块清单：{exc}', None
+
+        deleted_dir = Path(backup_root) / 'deleted'
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+        archive = deleted_dir / f"{module['id']}_{stamp}_{filename}"
+        if archive.exists():
+            archive = deleted_dir / f"{module['id']}_{stamp}_{uuid.uuid4().hex[:4]}_{filename}"
+        try:
+            deleted_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, archive)
+            _write_json(archive.with_suffix('.meta.json'), {
+                'module': module,
+                'versions': detail['versions'],
+                'logs': detail['logs'],
+                'deleted_at': _now(),
+            })
+            os.unlink(target)
+            remove_manifest_record(module_dir, filename)
+            removed = db.delete_module(name, source)
+            if not removed:
+                raise RuntimeError('模块记录删除失败')
+        except Exception as exc:
+            try:
+                if not target.exists() and archive.exists():
+                    shutil.copy2(archive, target)
+                if old_manifest is None:
+                    manifest_path.unlink(missing_ok=True)
+                else:
+                    manifest_path.write_bytes(old_manifest)
+                restored = load_module_manifest(module_dir, template_dir=template_dir)
+                if restored:
+                    db.sync_modules(restored, source)
+            except Exception:
+                pass
+            return 'error', f'删除模块失败：{exc}', None
+
+        if thumbnail_root:
+            for old in Path(thumbnail_root).glob(f"{module['id']}_*.png"):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        return 'ok', '', {
+            'id': module['id'], 'name': name, 'file': filename, 'archived': str(archive),
+        }
 
 
 def module_thumbnail(module_dir, thumbnail_root, module):

@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { formatFileSize } from '../fileSize'
+import AddModuleDialog from './AddModuleDialog'
+import DeleteModuleDialog from './DeleteModuleDialog'
 
 const API = '/api'
 
@@ -10,6 +12,10 @@ export default function ModuleList({ source = '', sourceName = '模块库', sour
   const [q, setQ] = useState('')
   const [cat, setCat] = useState('')
   const [keeper, setKeeper] = useState('')
+  const [refreshTick, setRefreshTick] = useState(0)
+  const [adding, setAdding] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState(null)
+  const [notice, setNotice] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -46,17 +52,40 @@ export default function ModuleList({ source = '', sourceName = '模块库', sour
       window.removeEventListener('focus', onFocus)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [q, cat, keeper, source])
+  }, [q, cat, keeper, source, refreshTick])
 
   const sum = { words: data.items.reduce((a, x) => a + (x.words || 0), 0), images: data.items.reduce((a, x) => a + (x.images || 0), 0), size: data.items.reduce((a, x) => a + (x.size_kb || 0), 0) }
+
+  const handleAdded = data => {
+    const m = data?.module
+    setAdding(false)
+    setNotice(m ? `已新增模块「${m.name}」，文件 ${m.file} 已上传` : '模块已新增')
+    setRefreshTick(x => x + 1)
+  }
+
+  const handleDeleted = data => {
+    const name = pendingDelete?.name || data?.name || ''
+    setPendingDelete(null)
+    setNotice(`已删除模块「${name}」，原文件已归档到模块库备份`)
+    setRefreshTick(x => x + 1)
+  }
 
   return (
     <div>
       <div className="card glass-top">
-        <div className="source-banner">
-          <b>{sourceName}</b>
-          {sourceAvailable === false && <span className="source-offline">🔌 当前来源不可访问（网盘未连接）——已展示最近一次同步结果或空列表</span>}
+        <div className="library-head">
+          <div className="source-banner">
+            <b>{sourceName}</b>
+            {sourceAvailable === false && <span className="source-offline">当前来源不可访问（网盘未连接）——已展示最近一次同步结果或空列表</span>}
+          </div>
+          <button
+            type="button" className="btn add-module-btn"
+            disabled={sourceAvailable === false}
+            title={sourceAvailable === false ? '当前来源不可访问，无法新增模块' : `向${sourceName}上传并新增模块`}
+            onClick={() => { setNotice(''); setAdding(true) }}
+          >＋ 新增模块</button>
         </div>
+        {notice && <div className="success-note library-notice">✓ {notice}</div>}
         <div className="filters">
           <input placeholder="搜索模块名称…" value={q} onChange={e => setQ(e.target.value)} style={{ width: 260 }} />
           <select value={cat} onChange={e => setCat(e.target.value)}>
@@ -91,13 +120,34 @@ export default function ModuleList({ source = '', sourceName = '模块库', sour
                 <td>{m.words}</td>
                 <td>{m.images}</td>
                 <td className="no-break">{formatFileSize(m.size_kb)}</td>
-                <td><button className="icon-btn" title="更新模块 / 查看详情" onClick={e => { e.stopPropagation(); onSelect(m.name) }}>✎ 更新</button></td>
+                <td>
+                  <div className="row-actions">
+                    <button type="button" className="icon-btn" title="更新模块 / 查看详情" onClick={e => { e.stopPropagation(); onSelect(m.name) }}>✎ 更新</button>
+                    <button
+                      type="button" className="icon-btn danger" title="删除模块"
+                      disabled={sourceAvailable === false}
+                      onClick={e => { e.stopPropagation(); setNotice(''); setPendingDelete(m) }}
+                    >删除</button>
+                  </div>
+                </td>
               </tr>
             ))}
             {data.items.length === 0 && <tr><td colSpan={9} className="muted" style={{ textAlign: 'center', padding: 20 }}>无匹配模块</td></tr>}
           </tbody>
         </table>
       </div>
+      {adding && (
+        <AddModuleDialog
+          source={source} sourceName={sourceName} categories={categories} keepers={keepers}
+          onClose={() => setAdding(false)} onAdded={handleAdded}
+        />
+      )}
+      {pendingDelete && (
+        <DeleteModuleDialog
+          moduleName={pendingDelete.name} source={source} sourceName={sourceName}
+          onClose={() => setPendingDelete(null)} onDeleted={handleDeleted}
+        />
+      )}
     </div>
   )
 }

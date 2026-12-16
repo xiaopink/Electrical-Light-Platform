@@ -89,8 +89,8 @@ export default function App() {
         {page === 'fill'
           ? <FillView source={source} />
           : selected
-            ? <ModuleDetail name={selected} source={source} onBack={() => setSelected(null)} onRename={setSelected} />
-            : <ModuleList source={source} sourceName={sourceName} sourceAvailable={sourceAvailable} onSelect={setSelected} />}
+            ? <ModuleDetail name={selected} source={source} sourceName={sourceName} onBack={() => setSelected(null)} onRename={setSelected} onDeleted={() => setSelected(null)} />
+            : <ModuleList key={source} source={source} sourceName={sourceName} sourceAvailable={sourceAvailable} onSelect={setSelected} />}
         <footer className="foot">
           <span>售前轻量化平台 <b>v{APP_VERSION}</b>{source ? ` · 当前来源：${sourceName}` : ''}</span>
         </footer>

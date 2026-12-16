@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatFileSize } from '../fileSize'
+import DeleteModuleDialog from './DeleteModuleDialog'
 
 const API = '/api'
 
-export default function ModuleDetail({ name, source = '', onBack, onRename }) {
+export default function ModuleDetail({ name, source = '', sourceName = '模块库', onBack, onRename, onDeleted }) {
   const [d, setD] = useState(null)
   const [form, setForm] = useState({ version: '', keeper: '', log: '' })
   const [file, setFile] = useState(null)
@@ -14,6 +15,7 @@ export default function ModuleDetail({ name, source = '', onBack, onRename }) {
   const [busy, setBusy] = useState(false)
   const [zoom, setZoom] = useState(false)
   const [thumbError, setThumbError] = useState(false)
+  const [deleteOpen, setDeleteOpen] = useState(false)
   const fileRef = useRef(null)
 
   useEffect(() => {
@@ -120,6 +122,7 @@ export default function ModuleDetail({ name, source = '', onBack, onRename }) {
                 <>
                   <h2>{m.name}</h2>
                   <button className="icon-btn" onClick={() => { setRenaming(true); setNewName(m.name); setMsg(''); setNotice('') }}>✎ 修改名称</button>
+                  <button className="icon-btn danger module-delete-btn" type="button" onClick={() => { setDeleteOpen(true); setMsg(''); setNotice('') }}>删除模块</button>
                 </>
               )}
             </div>
@@ -213,6 +216,12 @@ export default function ModuleDetail({ name, source = '', onBack, onRename }) {
             <img src={thumbUrl} alt={`${m.name} 首页预览`} />
           </div>
         </div>
+      )}
+      {deleteOpen && (
+        <DeleteModuleDialog
+          moduleName={m.name} source={source} sourceName={sourceName}
+          onClose={() => setDeleteOpen(false)} onDeleted={() => { setDeleteOpen(false); onDeleted?.() }}
+        />
       )}
     </div>
   )

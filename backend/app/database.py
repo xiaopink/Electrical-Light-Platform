@@ -206,6 +206,47 @@ def all_modules(source='local'):
     conn.close()
     return [dict(r) for r in rows]
 
+def mark_module_created(name, source='local', keeper='', file='', log='手动新增模块并上传文件'):
+    """补充手动新增模块的初始版本说明与创建日志。"""
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT id FROM modules WHERE source=? AND name=?', (source, name)).fetchone()
+            if not row:
+                return 'not_found'
+            now_text = now()
+            conn.execute("UPDATE versions SET updated_at=?, keeper=?, log=?, file=? WHERE module_id=? AND version='v1'",
+                         (now_text, keeper, log, file, row['id']))
+            conn.execute("UPDATE change_logs SET detail=?, created_at=? WHERE module_id=? AND action='create'",
+                         (f'手动新增模块 <{name}>：上传 {file}', now_text, row['id']))
+            conn.commit()
+            return 'ok'
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+def delete_module(name, source='local'):
+    """从 SQLite 删除模块及其版本/日志，返回被删除的模块记录；不存在返回 None。"""
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT * FROM modules WHERE source=? AND name=?', (source, name)).fetchone()
+            if not row:
+                return None
+            record = dict(row)
+            conn.execute('DELETE FROM versions WHERE module_id=?', (row['id'],))
+            conn.execute('DELETE FROM change_logs WHERE module_id=?', (row['id'],))
+            conn.execute('DELETE FROM modules WHERE id=?', (row['id'],))
+            conn.commit()
+            return record
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
 def module_detail(name, source='local'):
     conn = get_conn()
     row = conn.execute('SELECT * FROM modules WHERE source=? AND name=?', (source, name)).fetchone()

@@ -205,3 +205,31 @@ def patch_manifest_record(module_dir, filename, updates):
             os.replace(tmp, manifest_path)
             return dict(updated), old
     raise KeyError(filename)
+
+
+def remove_manifest_record(module_dir, filename):
+    """从 manifest 中原子移除指定文件记录，返回被移除的记录；不存在返回 None。"""
+    module_dir = os.path.abspath(module_dir)
+    manifest_path = os.path.join(module_dir, 'manifest.json')
+    with _scan_lock:
+        try:
+            with open(manifest_path, encoding='utf-8') as f:
+                records = json.load(f)
+        except Exception:
+            return None
+        if not isinstance(records, list):
+            return None
+        removed = None
+        remaining = []
+        for record in records:
+            if removed is None and record.get('文件') == filename:
+                removed = dict(record)
+            else:
+                remaining.append(record)
+        if removed is None:
+            return None
+        tmp = manifest_path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(remaining, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, manifest_path)
+        return removed
