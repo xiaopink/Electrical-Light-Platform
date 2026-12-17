@@ -95,6 +95,8 @@ def check(template_path, output_path, out_md, out_json, preserved=None, override
             if extra: roster.append({'chapter':n['title'],'template_children':len(tt),'output_children':len(ot),'extra':extra[:8]})
     num_issues=heading_num_problems(of)
     imgs=len(od.element.body.findall('.//'+W('w:drawing')))
+    passed = len(ob) == 0 and not placeholders and not missing_preserve
+    status = '通过' if passed else ('有异常' if (placeholders or missing_preserve) else '有未填空白')
     result={
         'summary':{
             '模板空白叶':len(tb),'成稿空白叶':len(ob),'成稿图片':imgs,'成稿段落':len(od.paragraphs),'成稿表格':len(od.tables),
@@ -105,13 +107,14 @@ def check(template_path, output_path, out_md, out_json, preserved=None, override
         '编号问题': num_issues,
         '模板内容可能丢失': missing_preserve[:30],
         '名单差异(需人工确认)': roster,
-        '通过': len(ob)<=len(tb) and not placeholders and not missing_preserve,
+        '状态': status,
+        '通过': passed,
     }
     json.dump(result,open(out_json,'w',encoding='utf-8'),ensure_ascii=False,indent=2)
     L=[]
     L.append('# 成稿整体检查报告\n')
     s=result['summary']
-    L.append(f"## 概览\n- 模板空白叶：{s['模板空白叶']}\n- 成稿空白叶：{s['成稿空白叶']}\n- 成稿：{s['成稿段落']} 段 / {s['成稿表格']} 表 / {s['成稿图片']} 图\n- 结论：{'✅ 通过（人工终审）' if result['通过'] else '⚠️ 有需关注项，见下'}\n")
+    L.append(f"## 概览\n- 模板空白叶：{s['模板空白叶']}\n- 成稿空白叶：{s['成稿空白叶']}\n- 成稿：{s['成稿段落']} 段 / {s['成稿表格']} 表 / {s['成稿图片']} 图\n- 结论：{'✅ 通过（人工终审）' if result['通过'] else '⚠️ ' + result['状态'] + '，见下'}\n")
     L.append('## 1. 完整性（残留空白）\n')
     L.append('无残留空白。\n' if not ob else '\n'.join('- 待确认: '+x for x in ob)+'\n')
     if preserved_blank:

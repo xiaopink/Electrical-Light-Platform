@@ -215,6 +215,8 @@ def _run_job(job_id):
                 j["state"] = "done"
                 j["result"] = res
                 j["out_docx"] = os.path.join(out_dir, "成稿_%s.docx" % tag)
+                j["out_report"] = os.path.join(out_dir, "检查报告_%s.md" % tag)
+                j["out_json"] = os.path.join(out_dir, "检查报告_%s.json" % tag)
                 j["finished"] = _now()
                 j["progress"] = {"pct": 100, "stage": "完成", "detail": "", "updated": _ts()}
                 logs = j.setdefault("logs", [])

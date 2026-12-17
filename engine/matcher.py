@@ -57,6 +57,17 @@ def match_modules(blank_leaves, manifest, min_ratio=0.82):
             unmatched.append({**bl})
     return matched, unmatched
 
+def match_chapter_module(title, manifest, min_ratio=0.82):
+    """按章节标题匹配模块：精确/匹配标题优先，相似度 >= min_ratio 兜底。"""
+    def match_title(module):
+        return module.get('匹配标题') or module['模块名称']
+    target = normalize_title(title)
+    mods = [m for m in manifest if normalize_title(match_title(m)) == target]
+    if mods:
+        return mods[0]
+    scored = sorted(((title_sim(match_title(m), title), m) for m in manifest), key=lambda x: -x[0])
+    return scored[0][1] if scored and scored[0][0] >= min_ratio else None
+
 if __name__=='__main__':
     import sys; sys.path.insert(0,'.')
     from docx import Document

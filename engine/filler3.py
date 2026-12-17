@@ -11,7 +11,7 @@ from lxml import etree
 from docx import Document
 from docx.oxml.ns import qn
 from .core import build_section_tree, walk_elements, el_text, el_drawings, el_picts
-from .matcher import normalize_title, load_module_manifest, title_sim
+from .matcher import normalize_title, load_module_manifest, title_sim, match_chapter_module
 
 W=qn
 R_NS='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
@@ -98,7 +98,21 @@ class Filler3:
         self.roster_chapters=set(self.rules.get('对象更替并批注',[]))
         self.strip_pagebreak=set(self.rules.get('去分页',[]))
         self._strip_pb=False
-        self.comment_defs=[]; self.next_comment=0
+        self.comment_defs=[]
+        self._comments_root=None
+        if 'word/comments.xml' in self.parts:
+            try:
+                self._comments_root=_tree(self.parts['word/comments.xml'])
+                ids=[]
+                for c in self._comments_root.findall(W('w:comment')):
+                    try: ids.append(int(c.get(W('w:id'))))
+                    except (TypeError, ValueError): pass
+                self.next_comment=max(ids, default=-1)+1
+            except Exception:
+                self._comments_root=None
+                self.next_comment=0
+        else:
+            self.next_comment=0
         self.now_iso=datetime.datetime.now().astimezone().isoformat()
         self.notes=[]
         self.override_log=[]
@@ -397,16 +411,10 @@ class Filler3:
         total=len(chapters)
         for idx,ch in enumerate(chapters):
             if progress: progress(idx, total, ch['title'])
-            def match_title(module):
-                return module.get('匹配标题') or module['模块名称']
-
-            mods=[m for m in man if normalize_title(match_title(m))==normalize_title(ch['title'])]
-            if not mods:
-                scored=sorted(((title_sim(match_title(m),ch['title']),m) for m in man), key=lambda x:-x[0])
-                if scored and scored[0][0]>=0.82: mods=[scored[0][1]]
-            if not mods: continue
+            mod=match_chapter_module(ch['title'], man)
+            if not mod: continue
             mode='block_sync' if ch['title'] in self.block_sync else ('preserve' if ch['title'] in self.preserve else 'tree_sync')
-            mp=os.path.join(module_dir,mods[0]['文件'])
+            mp=os.path.join(module_dir,mod['文件'])
             mdoc=Document(mp)
             melems=walk_elements(mdoc)
             mroot,mflat=build_section_tree(melems)
@@ -437,7 +445,9 @@ class Filler3:
             r=etree.SubElement(relroot,'{http://schemas.openxmlformats.org/package/2006/relationships}Relationship')
             r.set('Id',rid); r.set('Type',tp); r.set('Target',tgt)
         if self.comment_defs:
-            cm=_tree('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>')
+            cm=self._comments_root
+            if cm is None:
+                cm=_tree('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>')
             for c in self.comment_defs:
                 el=etree.SubElement(cm, W('w:comment'))
                 el.set(W('w:id'),c['id']); el.set(W('w:author'),c['author']); el.set(W('w:date'),c['date']); el.set(W('w:initials'),'P')
@@ -445,16 +455,28 @@ class Filler3:
                 r=etree.SubElement(p, W('w:r')); t=etree.SubElement(r, W('w:t'))
                 t.text=c['text']
             self.parts['word/comments.xml']=_xml(cm)
-            rc=etree.SubElement(relroot,'{http://schemas.openxmlformats.org/package/2006/relationships}Relationship')
-            rc.set('Id','rComments0')
-            rc.set('Type','http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments')
-            rc.set('Target','comments.xml')
+            comment_rel_type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments'
+            existing_rel=next((r for r in relroot
+                               if r.get('Type')==comment_rel_type and r.get('Target')=='comments.xml'),None)
+            if existing_rel is None:
+                existing_ids={r.get('Id') for r in relroot}
+                rid='rComments0'; idx=1
+                while rid in existing_ids:
+                    rid=f'rComments{idx}'; idx+=1
+                rc=etree.SubElement(relroot,'{http://schemas.openxmlformats.org/package/2006/relationships}Relationship')
+                rc.set('Id',rid)
+                rc.set('Type',comment_rel_type)
+                rc.set('Target','comments.xml')
         self.parts[rels_name]=_xml(relroot)
         ct=_tree(self.parts['[Content_Types].xml'])
         if 'word/comments.xml' in self.parts:
-            ov=etree.SubElement(ct, CT_ROOT+'Override')
-            ov.set('PartName','/word/comments.xml')
-            ov.set('ContentType','application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml')
+            has_comments_override=any(
+                o.get('PartName')=='/word/comments.xml' for o in ct.findall(CT_ROOT+'Override')
+            )
+            if not has_comments_override and self.comment_defs:
+                ov=etree.SubElement(ct, CT_ROOT+'Override')
+                ov.set('PartName','/word/comments.xml')
+                ov.set('ContentType','application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml')
         exts={d.get('Extension','').lower() for d in ct.findall(CT_ROOT+'Default')}
         for pn in self.media:
             ext=pn.rsplit('.',1)[-1].lower()

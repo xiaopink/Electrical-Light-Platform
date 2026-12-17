@@ -3,6 +3,7 @@ import { defaultModuleNames, groupModules, synchronizeModuleSelection } from '..
 
 const API = '/api'
 const STATE_LABEL = { queued: '排队中', running: '运行中', done: '已完成', error: '失败', cancelled: '已取消' }
+const MODE_LABEL = { tree_sync: '仅填空章', block_sync: '补充同层块', preserve: '保留模板' }
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 
 const pad2 = n => String(n).padStart(2, '0')
@@ -15,7 +16,7 @@ const splitAction = text => {
 }
 
 export default function FillView({ source = '' }) {
-  const [dir, setDir] = useState('')
+  const [dir, setDir] = useState(() => localStorage.getItem('tpl_dir') || '')
   const [tpls, setTpls] = useState({ dir: '', exists: false, items: [] })
   const [selected, setSelected] = useState([])
   const [modules, setModules] = useState([])
@@ -25,6 +26,9 @@ export default function FillView({ source = '' }) {
   const [history, setHistory] = useState([])
   const [locked, setLocked] = useState(false)
   const [scanMsg, setScanMsg] = useState('')
+  const [jobMsg, setJobMsg] = useState('')
+  const [preview, setPreview] = useState(null)
+  const [previewBusy, setPreviewBusy] = useState(false)
   const [viewMonth, setViewMonth] = useState(() => {
     const d = new Date()
     return new Date(d.getFullYear(), d.getMonth(), 1)
@@ -37,6 +41,40 @@ export default function FillView({ source = '' }) {
   const selectedModulesRef = useRef([])
 
   const fetchHistory = () => fetch(`${API}/fill/history`).then(r => r.json()).catch(() => [])
+  const downloadUrl = (id, kind) => `${API}/fill/${id}/download?kind=${kind}`
+
+  const revealJob = async id => {
+    setJobMsg('')
+    try {
+      const r = await fetch(`${API}/fill/${id}/reveal`, { method: 'POST' })
+      if (!r.ok) {
+        const e = await r.json().catch(() => ({}))
+        setJobMsg('打开文件夹失败：' + (e.detail || r.status))
+      }
+    } catch (e) {
+      setJobMsg('打开文件夹失败：' + e.message)
+    }
+  }
+
+  const runPreview = async () => {
+    if (!selected.length) { setMsg('请先扫描并选择模板'); return }
+    if (!selectedModules.length) { setMsg('请至少勾选一个填充模块'); return }
+    setPreviewBusy(true); setMsg('')
+    try {
+      const r = await fetch(`${API}/fill/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templates: selected, modules: selectedModules, source }),
+      })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.detail || String(r.status))
+      setPreview(data)
+    } catch (e) {
+      setMsg('匹配预览失败：' + e.message)
+    } finally {
+      setPreviewBusy(false)
+    }
+  }
 
   const stopPolling = () => { clearInterval(timer.current); timer.current = null }
 
@@ -138,7 +176,7 @@ export default function FillView({ source = '' }) {
   const start = async () => {
     if (!selected.length) { setMsg('请先扫描并选择模板'); return }
     if (!selectedModules.length) { setMsg('请至少勾选一个填充模块'); return }
-    setMsg('')
+    setMsg(''); setJobMsg('')
     try {
       const r = await fetch(`${API}/fill/batch`, {
         method: 'POST',
@@ -340,12 +378,58 @@ export default function FillView({ source = '' }) {
           <button className="btn primary" onClick={start} disabled={!selected.length || !selectedModules.length}>
             {selected.length > 1 ? `批量生成（${selected.length}）` : '生成成稿'}
           </button>
+          <button className="btn ghost" type="button" onClick={runPreview} disabled={!selected.length || !selectedModules.length || previewBusy}>
+            {previewBusy ? '预演中…' : '匹配预览'}
+          </button>
           {msg && <span style={{ color: '#b91c1c', fontSize: 13 }}>{msg}</span>}
           <span className="muted" style={{ fontSize: 12 }}>
             各章节可独立勾选；同章节有多个版本时单选一个。包名自动取文件名中的包号，任务按顺序串行执行
           </span>
         </div>
       </div>
+
+      {preview && (
+        <div className="card glass-top preview-card">
+          <div className="preview-head">
+            <div>
+              <h3>匹配预览（只读预演，不写成稿）</h3>
+              <p className="muted">按当前模板和勾选模块预演章节命中情况，提前发现标题不一致或未匹配空白。</p>
+            </div>
+            <button className="icon-btn" type="button" onClick={() => setPreview(null)}>收起</button>
+          </div>
+          {preview.items?.map((item, idx) => (
+            <details key={item.template} className="preview-template" open={idx === 0}>
+              <summary>
+                <b>{fileName(item.template)}</b>
+                <span>空白 {item.blank_count}</span>
+                <span className="ok-text">命中 {item.matched_count}</span>
+                <span className={item.unmatched_count ? 'warn-text' : ''}>未匹配 {item.unmatched_count}</span>
+              </summary>
+              <div className="preview-chapters">
+                {item.chapters?.map(ch => (
+                  <div key={ch.chapter} className={`preview-chapter${ch.unmatched_count ? ' warn' : ch.matched_count ? ' ok' : ''}`}>
+                    <div className="preview-chapter-head">
+                      <b>{ch.chapter}</b>
+                      <span className={`mode-chip mode-${ch.mode}`}>{MODE_LABEL[ch.mode] || ch.mode}</span>
+                      {ch.annotations?.map(a => <span key={a} className="preview-anno">{a}</span>)}
+                      <span className="preview-count">
+                        {ch.blank_count === 0 ? (ch.mode === 'preserve' ? '按策略保留模板' : (ch.module ? '章节标题已命中' : '模板已有内容')) : `命中 ${ch.matched_count} / 未匹配 ${ch.unmatched_count}`}
+                      </span>
+                    </div>
+                    {(ch.module || ch.matched?.length > 0) && (
+                      <div className="preview-modules">
+                        {ch.module && <span className="preview-module chapter-module">章节模块：{ch.module}</span>}
+                        {[...new Set(ch.matched.map(x => x.module))].map(name => <span key={name} className="preview-module">{name}</span>)}
+                      </div>
+                    )}
+                    {ch.unmatched?.length > 0 && <div className="preview-unmatched">未匹配空白：{ch.unmatched.join('；')}</div>}
+                  </div>
+                ))}
+              </div>
+            </details>
+          ))}
+        </div>
+      )}
 
       {job && (
         <div className="card glass-top">
@@ -364,6 +448,14 @@ export default function FillView({ source = '' }) {
           </div>
           {Array.isArray(job.modules) && job.modules.length > 0 && (
             <div className="selected-module-note" title={job.modules.join('、')}>本次使用：{job.modules.join('、')}</div>
+          )}
+          {job.state === 'done' && (
+            <div className="job-actions">
+              <a className="btn ghost btn-link" href={downloadUrl(job.id, 'docx')}>↓ 下载成稿</a>
+              <a className="btn ghost btn-link" href={downloadUrl(job.id, 'report')}>↓ 下载检查报告</a>
+              <button className="btn secondary" type="button" onClick={() => revealJob(job.id)}>在 Finder 中显示</button>
+              {jobMsg && <span className="form-error inline">{jobMsg}</span>}
+            </div>
           )}
           {['running', 'done', 'error'].includes(job.state) && (
             <div className="progress-box">
@@ -507,7 +599,13 @@ export default function FillView({ source = '' }) {
             {selectedTasks.length === 0 && <div className="day-empty">当日暂无任务记录</div>}
             <div className="task-list">
               {selectedTasks.map(h => (
-                <div key={h.id} className="task-row">
+                <div
+                  key={h.id}
+                  className={`task-row selectable${job?.id === h.id ? ' active' : ''}`}
+                  role="button" tabIndex={0} title="点击查看任务详情"
+                  onClick={() => { setJob(h); setJobMsg('') }}
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setJob(h); setJobMsg('') } }}
+                >
                   <div className="task-time">{String(h.created || '').slice(11, 16) || '--:--'}</div>
                   <div className="task-main">
                     <div className="task-top">
@@ -526,9 +624,15 @@ export default function FillView({ source = '' }) {
                     )}
                   </div>
                   <div className="task-actions">
-                    {h.state === 'queued' && <button className="icon-btn" onClick={() => cancelJob(h.id)}>取消</button>}
+                    {h.state === 'done' && (
+                      <>
+                        <a className="icon-btn link-btn" href={downloadUrl(h.id, 'docx')} title="下载成稿" onClick={e => e.stopPropagation()}>成稿</a>
+                        <a className="icon-btn link-btn" href={downloadUrl(h.id, 'report')} title="下载检查报告" onClick={e => e.stopPropagation()}>报告</a>
+                      </>
+                    )}
+                    {h.state === 'queued' && <button className="icon-btn" onClick={e => { e.stopPropagation(); cancelJob(h.id) }}>取消</button>}
                     {['done', 'error', 'cancelled'].includes(h.state) && (
-                      <button className="icon-btn danger" onClick={() => deleteJob(h.id)}>删除</button>
+                      <button className="icon-btn danger" onClick={e => { e.stopPropagation(); deleteJob(h.id) }}>删除</button>
                     )}
                   </div>
                 </div>

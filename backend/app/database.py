@@ -282,6 +282,42 @@ def rename_module(old_name, new_name, source='local'):
         finally:
             conn.close()
 
+def update_module_meta(name, source='local', updates=None):
+    """更新模块元数据（分类/维护人/概要/匹配标题），并写入更新日志。"""
+    updates = updates or {}
+    fields = [('category', '分类'), ('keeper', '维护人'), ('summary', '概要'), ('match_title', '匹配标题')]
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute('SELECT * FROM modules WHERE source=? AND name=?', (source, name)).fetchone()
+            if not row:
+                return 'not_found'
+            sets = []
+            values = []
+            changes = []
+            for col, label in fields:
+                if col not in updates:
+                    continue
+                new_value = str(updates[col] or '')
+                old_value = str(row[col] or '')
+                if new_value == old_value:
+                    continue
+                sets.append(f'{col}=?')
+                values.append(new_value)
+                changes.append(f"{label} {old_value[:24] or '（空）'} → {new_value[:24] or '（空）'}")
+            if not sets:
+                return 'unchanged'
+            conn.execute(f"UPDATE modules SET {', '.join(sets)} WHERE id=?", values + [row['id']])
+            conn.execute('INSERT INTO change_logs(module_id, action, detail, created_at) VALUES (?,?,?,?)',
+                         (row['id'], 'meta', '模块信息修改：' + '；'.join(changes), now()))
+            conn.commit()
+            return 'ok'
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
 def record_module_upload(module_id, version, keeper, log, file):
     """记录一次真实文件上传并切换当前生效版本。"""
     with _lock:

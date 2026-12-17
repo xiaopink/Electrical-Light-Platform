@@ -25,18 +25,24 @@ export default function ModuleList({ source = '', sourceName = '模块库', sour
     if (q) p.set('q', q)
     if (cat) p.set('category', cat)
     if (keeper) p.set('keeper', keeper)
+    const meta = new URLSearchParams()
+    if (source) meta.set('source', source)
     const load = () => {
       if (inFlight) return
       inFlight = true
       Promise.all([
         fetch(`${API}/modules?${p}`, { cache: 'no-store' }).then(r => r.json()),
-        fetch(`${API}/modules/categories`, { cache: 'no-store' }).then(r => r.json()),
-        fetch(`${API}/modules/keepers`, { cache: 'no-store' }).then(r => r.json()),
+        fetch(`${API}/modules/categories?${meta}`, { cache: 'no-store' }).then(r => r.json()),
+        fetch(`${API}/modules/keepers?${meta}`, { cache: 'no-store' }).then(r => r.json()),
       ]).then(([moduleData, categoryData, keeperData]) => {
         if (cancelled) return
+        const nextCategories = Array.isArray(categoryData) ? categoryData : []
+        const nextKeepers = Array.isArray(keeperData) ? keeperData : []
         setData(moduleData)
-        setCategories(categoryData)
-        setKeepers(keeperData)
+        setCategories(nextCategories)
+        setKeepers(nextKeepers)
+        setCat(prev => (prev && !nextCategories.includes(prev) ? '' : prev))
+        setKeeper(prev => (prev && !nextKeepers.includes(prev) ? '' : prev))
       }).catch(() => { /* 保留上次成功同步的数据 */ }).finally(() => { inFlight = false })
     }
     const delay = setTimeout(load, q ? 300 : 0)

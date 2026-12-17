@@ -16,6 +16,12 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
   const [zoom, setZoom] = useState(false)
   const [thumbError, setThumbError] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [editingMeta, setEditingMeta] = useState(false)
+  const [metaForm, setMetaForm] = useState({ category: '', keeper: '', summary: '', match_title: '' })
+  const [metaBusy, setMetaBusy] = useState(false)
+  const [metaError, setMetaError] = useState('')
+  const [metaCategories, setMetaCategories] = useState([])
+  const [metaKeepers, setMetaKeepers] = useState([])
   const fileRef = useRef(null)
 
   useEffect(() => {
@@ -27,9 +33,51 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
         setD(data)
         setThumbError(false)
         setZoom(false)
+        setEditingMeta(false)
       })
     return () => { cancelled = true }
   }, [name, source])
+
+  const openMeta = module => {
+    setRenaming(false)
+    setMsg('')
+    setNotice('')
+    setMetaError('')
+    setMetaForm({
+      category: module.category || '',
+      keeper: module.keeper || '',
+      summary: module.summary || '',
+      match_title: module.match_title || '',
+    })
+    setEditingMeta(true)
+    Promise.all([
+      fetch(`${API}/modules/categories?source=${encodeURIComponent(source)}`, { cache: 'no-store' }).then(r => r.ok ? r.json() : []),
+      fetch(`${API}/modules/keepers?source=${encodeURIComponent(source)}`, { cache: 'no-store' }).then(r => r.ok ? r.json() : []),
+    ]).then(([cats, ks]) => {
+      setMetaCategories(Array.isArray(cats) ? cats : [])
+      setMetaKeepers(Array.isArray(ks) ? ks : [])
+    }).catch(() => { /* 无候选不影响手动输入 */ })
+  }
+
+  const saveMeta = async e => {
+    e.preventDefault()
+    setMetaBusy(true); setMetaError(''); setNotice('')
+    try {
+      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/meta?source=${encodeURIComponent(source)}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(metaForm),
+      })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.detail || String(r.status))
+      setD(data)
+      setEditingMeta(false)
+      setNotice('模块信息已保存')
+    } catch (err) {
+      setMetaError('保存失败：' + err.message)
+    } finally {
+      setMetaBusy(false)
+    }
+  }
 
   const rename = async e => {
     e.preventDefault()
@@ -121,24 +169,59 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
               ) : (
                 <>
                   <h2>{m.name}</h2>
-                  <button className="icon-btn" onClick={() => { setRenaming(true); setNewName(m.name); setMsg(''); setNotice('') }}>✎ 修改名称</button>
+                  <button className="icon-btn" onClick={() => { setEditingMeta(false); setMetaError(''); setRenaming(true); setNewName(m.name); setMsg(''); setNotice('') }}>✎ 修改名称</button>
+                  {!editingMeta && <button className="icon-btn" type="button" onClick={() => openMeta(m)}>✎ 编辑信息</button>}
                   <button className="icon-btn danger module-delete-btn" type="button" onClick={() => { setDeleteOpen(true); setMsg(''); setNotice('') }}>删除模块</button>
                 </>
               )}
             </div>
             {notice && <div className="success-note">✓ {notice}</div>}
-            <div className="filters">
-              <span className="badge">{m.category}</span>
-              <span>当前版本：<b>{m.active_version || 'v1'}</b></span>
-              <span>维护人：<b>{m.keeper || '—'}</b></span>
-              <span>更新日期：<b>{m.updated_at}</b></span>
-              <span>文件：{m.file}</span>
-            </div>
+            {editingMeta ? (
+              <form className="meta-edit-form" onSubmit={saveMeta}>
+                <div className="meta-form-grid">
+                  <label><span className="field-label">分类</span>
+                    <input list="meta-category-options" autoFocus value={metaForm.category} maxLength={40}
+                      placeholder="留空为「待分类」" onChange={e => setMetaForm({ ...metaForm, category: e.target.value })} />
+                    <datalist id="meta-category-options">{metaCategories.map(c => <option key={c} value={c} />)}</datalist>
+                  </label>
+                  <label><span className="field-label">维护人</span>
+                    <input list="meta-keeper-options" value={metaForm.keeper} maxLength={40}
+                      placeholder="留空为「待指定」" onChange={e => setMetaForm({ ...metaForm, keeper: e.target.value })} />
+                    <datalist id="meta-keeper-options">{metaKeepers.map(k => <option key={k} value={k} />)}</datalist>
+                  </label>
+                </div>
+                <label><span className="field-label">匹配标题</span>
+                  <input value={metaForm.match_title} maxLength={120} placeholder="用于匹配模板章节；留空时按模块名称匹配"
+                    onChange={e => setMetaForm({ ...metaForm, match_title: e.target.value })} />
+                </label>
+                <label><span className="field-label">概要</span>
+                  <textarea rows={2} maxLength={1000} value={metaForm.summary} placeholder="模块内容与适用场景说明"
+                    onChange={e => setMetaForm({ ...metaForm, summary: e.target.value })} />
+                </label>
+                {metaError && <p className="form-error">{metaError}</p>}
+                <div className="upload-actions">
+                  <button className="btn" type="submit" disabled={metaBusy}>{metaBusy ? '保存中…' : '保存信息'}</button>
+                  <button className="btn secondary" type="button" disabled={metaBusy}
+                    onClick={() => { setEditingMeta(false); setMetaError('') }}>取消</button>
+                  <span className="muted">分类、维护人、概要与匹配标题会同步写入清单与数据库。</span>
+                </div>
+              </form>
+            ) : (
+              <>
+                <div className="filters">
+                  <span className="badge">{m.category}</span>
+                  <span>当前版本：<b>{m.active_version || 'v1'}</b></span>
+                  <span>维护人：<b>{m.keeper || '—'}</b></span>
+                  <span>更新日期：<b>{m.updated_at}</b></span>
+                  <span>文件：{m.file}</span>
+                </div>
+                {m.summary && m.summary !== '(待提炼)' && <p className="muted">概要：{m.summary}</p>}
+              </>
+            )}
             <div className="stats">
               <span>字数 <b>{m.words}</b></span><span>图片 <b>{m.images}</b></span>
               <span>表格 <b>{m.tables}</b></span><span>文件容量 <b>{formatFileSize(m.size_kb)}</b></span>
             </div>
-            {m.summary && m.summary !== '(待提炼)' && <p className="muted">概要：{m.summary}</p>}
           </div>
 
           <div className="module-thumb-panel">

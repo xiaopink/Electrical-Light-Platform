@@ -190,6 +190,61 @@ def add_module(module_dir, backup_root, template_dir, name, category, keeper, su
         return 'ok', '', detail_payload(name, backup_root, source)
 
 
+def update_module_meta(module_dir, backup_root, template_dir, name, updates, source='local'):
+    """修改模块分类、维护人、概要和匹配标题，同步 manifest 与 SQLite。"""
+    cleaned = {}
+    try:
+        if 'category' in updates:
+            cleaned['category'] = _clean_short_text(updates.get('category'), '分类', 40) or '待分类'
+        if 'keeper' in updates:
+            cleaned['keeper'] = _clean_short_text(updates.get('keeper'), '维护人', 40) or '待指定'
+        if 'summary' in updates:
+            cleaned['summary'] = _clean_summary(updates.get('summary'))
+        if 'match_title' in updates:
+            cleaned['match_title'] = _clean_short_text(updates.get('match_title'), '匹配标题', 120)
+    except ValueError as exc:
+        return 'invalid', str(exc), None
+
+    manifest_map = {
+        'category': '分类', 'keeper': '维护人', 'summary': '概要', 'match_title': '匹配标题',
+    }
+    with ADMIN_LOCK:
+        detail = db.module_detail(name, source)
+        if not detail:
+            return 'not_found', '模块不存在', None
+        module = detail['module']
+        manifest_updates = {}
+        for field, manifest_key in manifest_map.items():
+            if field not in cleaned:
+                continue
+            if cleaned[field] != str(module.get(field) or ''):
+                manifest_updates[manifest_key] = cleaned[field]
+        if not manifest_updates:
+            return 'unchanged', '', detail_payload(name, backup_root, source)
+        manifest_updates['更新日期'] = _today()
+        try:
+            _, old_record = patch_manifest_record(module_dir, module['file'], manifest_updates)
+        except KeyError:
+            return 'missing_file', '模块文件不存在，无法修改信息', None
+        try:
+            status = db.update_module_meta(name, source, {k: cleaned[k] for k in cleaned if k in manifest_map})
+            if status == 'not_found':
+                raise RuntimeError('模块记录不存在')
+            records = load_module_manifest(module_dir, template_dir=template_dir)
+            db.sync_modules(records, source)
+        except Exception as exc:
+            revert = {k: old_record.get(k, '') for k in manifest_updates if k != '更新日期'}
+            revert['更新日期'] = old_record.get('更新日期', '')
+            try:
+                patch_manifest_record(module_dir, module['file'], revert)
+                records = load_module_manifest(module_dir, template_dir=template_dir)
+                db.sync_modules(records, source)
+            except Exception:
+                pass
+            return 'error', f'保存模块信息失败：{exc}', None
+        return 'ok', '', detail_payload(name, backup_root, source)
+
+
 def rename_module(module_dir, backup_root, template_dir, old_name, new_name, source='local'):
     try:
         new_name = _clean_name(new_name)
@@ -441,7 +496,9 @@ def module_thumbnail(module_dir, thumbnail_root, module):
             return cached
         tmp = Path(tempfile.mkdtemp(prefix='thumb-', dir=root))
         try:
-            qlmanage = shutil.which('qlmanage') or '/usr/bin/qlmanage'
+            qlmanage = shutil.which('qlmanage')
+            if not qlmanage:
+                raise RuntimeError('当前系统未提供 Quick Look（仅支持 macOS 缩略图）')
             subprocess.run(
                 [qlmanage, '-t', '-s', '900', '-o', str(tmp), str(source)],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,

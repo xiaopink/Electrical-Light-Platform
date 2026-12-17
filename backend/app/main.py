@@ -2,6 +2,8 @@
 import difflib
 import os
 import re
+import subprocess
+import sys
 import uuid
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,7 +12,7 @@ from pydantic import BaseModel
 import app.database as db
 import app.sources as sources_cfg
 
-app = FastAPI(title="电网标书模块库管理", version="0.9.0")
+app = FastAPI(title="电网标书模块库管理", version="0.10.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
@@ -33,6 +35,12 @@ class VersionIn(BaseModel):
 
 class RenameIn(BaseModel):
     name: str
+
+class MetaIn(BaseModel):
+    category: str | None = None
+    keeper: str | None = None
+    summary: str | None = None
+    match_title: str | None = None
 
 @app.get("/api/health")
 def health(source: str = ''):
@@ -172,7 +180,7 @@ async def create_module(
 def delete_module(name: str, source: str = ''):
     item = _module_item(source)
     status, message, data = module_ops.delete_module(
-        item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR, THUMBNAIL_DIR, name, item['id'],
+        item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR, os.path.join(THUMBNAIL_DIR, item['id']), name, item['id'],
     )
     if status == 'not_found':
         raise HTTPException(404, message)
@@ -204,6 +212,25 @@ def rename_module(name: str, body: RenameIn, source: str = ''):
         raise HTTPException(409, message or '模块名称未变化')
     if status == 'missing_file':
         raise HTTPException(409, message)
+    return d
+
+@app.patch("/api/modules/{name}/meta")
+def update_module_meta(name: str, body: MetaIn, source: str = ''):
+    item = _module_item(source)
+    updates = body.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(400, '没有需要更新的字段')
+    status, message, d = module_ops.update_module_meta(
+        item['dir'], item['backup'], DEFAULT_TEMPLATE_DIR, name, updates, item['id'],
+    )
+    if status == 'invalid':
+        raise HTTPException(400, message)
+    if status == 'not_found':
+        raise HTTPException(404, message)
+    if status == 'missing_file':
+        raise HTTPException(409, message)
+    if status == 'error':
+        raise HTTPException(500, message)
     return d
 
 @app.post("/api/modules/{name}/versions/upload")
@@ -283,7 +310,22 @@ import app.filljobs as filljobs
 import app.module_ops as module_ops
 from engine.module_catalog import load_module_manifest as load_module_catalog
 
-DEFAULT_TEMPLATE_DIR = '/Users/visionwang/iCloud云盘（归档）/Documents/工作管理/投标/电网/测试/样本/技术文件初版'
+def _resolve_templates_dir():
+    """模板目录：环境变量 > config/app.json > 项目相邻目录；缺失时由接口返回 exists=false。"""
+    configured = os.environ.get('PLATFORM_TEMPLATES_DIR', '').strip()
+    if not configured:
+        app_cfg_path = os.path.join(ROOT, 'config', 'app.json')
+        try:
+            import json as _json
+            with open(app_cfg_path, encoding='utf-8') as f:
+                configured = str((_json.load(f) or {}).get('templates_dir') or '').strip()
+        except Exception:
+            configured = ''
+    if not configured:
+        configured = '../样本/技术文件初版'
+    return configured if os.path.isabs(configured) else os.path.abspath(os.path.join(ROOT, configured))
+
+DEFAULT_TEMPLATE_DIR = _resolve_templates_dir()
 DEFAULT_MODULE_DIR = str(pathlib.Path(ROOT) / '模块库_demo')
 MODULE_BACKUP_DIR = str(pathlib.Path(ROOT) / '模块库备份')
 THUMBNAIL_DIR = str(pathlib.Path(MODULE_BACKUP_DIR) / '缩略图')
@@ -326,6 +368,11 @@ class BatchIn(BaseModel):
     modules: list[str] | None = None
     source: str = ''
 
+class PreviewIn(BaseModel):
+    templates: list[str] = []
+    modules: list[str] | None = None
+    source: str = ''
+
 def _derive_tags(templates):
     """批量任务的 tag 从文件名自动推导（优先取“包05”这样的包号），冲突时加序号。"""
     used = set()
@@ -352,6 +399,11 @@ def _normalize_modules(modules):
         raise HTTPException(400, "请至少选择一个填充模块")
     return names
 
+def _resolve_out_dir(value):
+    """成稿输出目录：相对路径统一相对项目根目录解析。"""
+    out_dir = str(value or '').strip() or str(pathlib.Path(ROOT) / 'outputs')
+    return out_dir if os.path.isabs(out_dir) else os.path.abspath(os.path.join(ROOT, out_dir))
+
 @app.get("/api/templates")
 def templates(dir: str = ''):
     d = dir or str(DEFAULT_TEMPLATE_DIR)
@@ -369,10 +421,11 @@ def fill_history():
 def fill(body: FillIn):
     if not os.path.isfile(body.template):
         raise HTTPException(404, f"模板不存在: {body.template}")
-    item = sources_cfg.resolve_or_default(body.source)
+    item = _module_item(body.source or sources_cfg.default_source_id())
     tag = body.tag.strip() or _derive_tags([body.template])[0]
     modules = _normalize_modules(body.modules)
-    job = filljobs.start(body.template, item['dir'], body.out_dir, tag, modules=modules, source=item['id'])
+    out_dir = _resolve_out_dir(body.out_dir)
+    job = filljobs.start(body.template, item['dir'], out_dir, tag, modules=modules, source=item['id'])
     return job
 
 @app.post("/api/fill/batch")
@@ -380,15 +433,31 @@ def fill_batch(body: BatchIn):
     templates = [t for t in body.templates if t]
     if not templates:
         raise HTTPException(400, "未选择模板")
-    item = sources_cfg.resolve_or_default(body.source)
+    item = _module_item(body.source or sources_cfg.default_source_id())
     for t in templates:
         if not os.path.isfile(t):
             raise HTTPException(404, f"模板不存在: {t}")
     modules = _normalize_modules(body.modules)
+    out_dir = _resolve_out_dir(body.out_dir)
     jobs = []
     for t, tag in zip(templates, _derive_tags(templates)):
-        jobs.append(filljobs.start(t, item['dir'], body.out_dir, tag, modules=modules, source=item['id']))
+        jobs.append(filljobs.start(t, item['dir'], out_dir, tag, modules=modules, source=item['id']))
     return {"jobs": jobs}
+
+@app.post("/api/fill/preview")
+def fill_preview(body: PreviewIn):
+    templates = [t for t in body.templates if t]
+    if not templates:
+        raise HTTPException(400, "未选择模板")
+    item = _module_item(body.source or sources_cfg.default_source_id())
+    modules = _normalize_modules(body.modules)
+    from engine.pipeline import preview as preview_pipeline
+    items = []
+    for t in templates:
+        if not os.path.isfile(t):
+            raise HTTPException(404, f"模板不存在: {t}")
+        items.append(preview_pipeline(t, item['dir'], modules=modules))
+    return {"items": items}
 
 @app.post("/api/fill/{job_id}/cancel")
 def fill_cancel(job_id: str):
@@ -414,6 +483,45 @@ def fill_status(job_id: str):
     if not job:
         raise HTTPException(404, f"任务不存在: {job_id}")
     return job
+
+def _fill_output(job_id, kind):
+    job = filljobs.get(job_id)
+    if not job:
+        raise HTTPException(404, f"任务不存在: {job_id}")
+    if job.get('state') != 'done':
+        raise HTTPException(409, '任务尚未完成，暂不能下载文件')
+    out_dir = os.path.realpath(_resolve_out_dir(job.get('out_dir')))
+    tag = str(job.get('tag') or '')
+    if kind == 'docx':
+        candidate = job.get('out_docx') or os.path.join(out_dir, f'成稿_{tag}.docx')
+        media = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    elif kind == 'report':
+        candidate = job.get('out_report') or os.path.join(out_dir, f'检查报告_{tag}.md')
+        media = 'text/markdown; charset=utf-8'
+    elif kind == 'json':
+        candidate = job.get('out_json') or os.path.join(out_dir, f'检查报告_{tag}.json')
+        media = 'application/json'
+    else:
+        raise HTTPException(400, '仅支持下载 docx / report / json')
+    real = os.path.realpath(candidate)
+    if os.path.commonpath([out_dir, real]) != out_dir:
+        raise HTTPException(400, '输出文件不在任务目录内')
+    if not os.path.isfile(real):
+        raise HTTPException(404, '成稿或检查报告尚未生成')
+    return job, real, media
+
+@app.get("/api/fill/{job_id}/download")
+def fill_download(job_id: str, kind: str = 'docx'):
+    _, path, media = _fill_output(job_id, kind)
+    return FileResponse(path, media_type=media, filename=os.path.basename(path))
+
+@app.post("/api/fill/{job_id}/reveal")
+def fill_reveal(job_id: str):
+    if sys.platform != 'darwin':
+        raise HTTPException(501, '仅支持 macOS Finder 定位')
+    _, path, _ = _fill_output(job_id, 'docx')
+    subprocess.Popen(['open', '-R', path])
+    return {'ok': True, 'path': path}
 
 # ---- 单端口托管前端（生产构建 dist），避免前端 dev 进程单独常驻 ----
 from fastapi.staticfiles import StaticFiles
