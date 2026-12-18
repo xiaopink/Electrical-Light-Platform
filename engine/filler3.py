@@ -6,12 +6,14 @@
 - block_sync   : 模块独有同层块补入(不批注)
 - preserve     : 完全保留模板
 """
-import os, zipfile, copy, difflib, datetime
+import os, re, zipfile, copy, difflib, datetime
 from lxml import etree
 from docx import Document
 from docx.oxml.ns import qn
-from .core import build_section_tree, walk_elements, el_text, el_drawings, el_picts
-from .matcher import normalize_title, load_module_manifest, title_sim, match_chapter_module
+from .core import (build_section_tree, walk_elements, el_text, el_drawings, el_picts,
+                   table_cell_texts as _cell_texts, table_row_sig as _row_sig,
+                   table_has_picture as _table_has_pic, table_data_state as _table_data_state)
+from .matcher import normalize_title, load_module_manifest, title_sim, select_chapter_nodes
 
 W=qn
 R_NS='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
@@ -52,31 +54,6 @@ def common_prefix_len(a,b):
         n+=1
     return n
 
-def _cell_texts(tr):
-    return [''.join(t.text or '' for t in tc.iter(W('w:t'))).strip() for tc in tr.findall(W('w:tc'))]
-
-def _row_sig(tr):
-    return ''.join(''.join(_cell_texts(tr)).split())
-
-def _table_has_pic(tbl):
-    return bool(tbl.findall('.//' + W('w:drawing')) or tbl.findall('.//' + W('w:pict')))
-
-def _table_data_state(tbl):
-    """返回 (有数据行数, 数据行总数)。整行同文的合并说明行不计入。"""
-    trs = tbl.findall(W('w:tr'))
-    if len(trs) < 2:
-        return 0, 0
-    filled = total = 0
-    for tr in trs[1:]:
-        cells = _cell_texts(tr)
-        uniq = {c for c in cells if c}
-        if len(uniq) == 1 and all(c == next(iter(uniq)) for c in cells):
-            continue
-        total += 1
-        if any(cells):
-            filled += 1
-    return filled, total
-
 class Filler3:
     def __init__(self, template_path, out_path):
         self.tpl_path=template_path; self.out_path=out_path
@@ -88,15 +65,29 @@ class Filler3:
         self.parts=_pkg(template_path)
         self.media={}; self.new_rels=[]; self.nextid=7000
         self.numroot=_tree(self.parts['word/numbering.xml']) if 'word/numbering.xml' in self.parts else None
+        self._heading_style_ids={}; self._style_heading_level={}; self._heading_shift=0
+        try:
+            sroot=_tree(self.parts['word/styles.xml'])
+            for st in sroot.findall(W('w:style')):
+                sid=st.get(W('w:styleId')); nm=st.find(W('w:name'))
+                name=(nm.get(W('w:val')) if nm is not None else '').lower()
+                m=re.match(r'(?:heading|标题)\s*(\d)', name)
+                if m and sid:
+                    lvl=int(m.group(1))
+                    self._heading_style_ids.setdefault(lvl, sid)
+                    self._style_heading_level[sid]=lvl
+        except Exception:
+            pass
         import json as _json
         rule_path=os.path.join(os.path.dirname(__file__),'..','config','rules.json')
         self.rules=_json.load(open(rule_path,encoding='utf-8')) if os.path.exists(rule_path) else {}
-        self.block_sync=set(self.rules.get('block_sync',[]))
-        self.preserve=set(self.rules.get('preserve',[]))
-        self.annotate_fill=set(self.rules.get('回填并批注',[]))
-        self.override_chapters=set(self.rules.get('差异覆盖并批注',[]))
-        self.roster_chapters=set(self.rules.get('对象更替并批注',[]))
-        self.strip_pagebreak=set(self.rules.get('去分页',[]))
+        norm_set=lambda key: {normalize_title(x) for x in self.rules.get(key,[])}
+        self.block_sync=norm_set('block_sync')
+        self.preserve=norm_set('preserve')
+        self.annotate_fill=norm_set('回填并批注')
+        self.override_chapters=norm_set('差异覆盖并批注')
+        self.roster_chapters=norm_set('对象更替并批注')
+        self.strip_pagebreak=norm_set('去分页')
         self._strip_pb=False
         self.comment_defs=[]
         self._comments_root=None
@@ -272,14 +263,36 @@ class Filler3:
         anchor=ch['el']; j=idx+1
         while j<len(self.elems):
             lvl,t,e=self.elems[j]
-            if lvl==1: break
+            if 0 < lvl <= ch['lvl']: break
             anchor=e; j+=1
         return anchor
+
+    def _shift_headings(self, elements):
+        """把插入内容的标题层级相对模板章节整体下移，避免模块 H2 逃出模板 H3 章节。"""
+        if not self._heading_shift:
+            return elements
+        for el in elements:
+            if el.tag != W('w:p'):
+                continue
+            pPr=el.find(W('w:pPr'))
+            if pPr is None:
+                continue
+            ps=pPr.find(W('w:pStyle'))
+            if ps is None:
+                continue
+            oldlvl=self._style_heading_level.get(ps.get(W('w:val')))
+            if not oldlvl:
+                continue
+            newlvl=max(1, min(9, oldlvl + self._heading_shift))
+            newid=self._heading_style_ids.get(newlvl)
+            if newid:
+                ps.set(W('w:val'), newid)
+        return elements
 
     def _fill_node_content(self, mod_path, tn, mn, tag, comment_text=None):
         seq=[e for e in self.collect_block(mn) if e is not mn['el']]
         if not seq: return 0
-        news=self.prep(mod_path, seq)
+        news=self._shift_headings(self.prep(mod_path, seq))
         for e in list(tn['body']):
             if e.getparent() is not None: e.getparent().remove(e)
         for c in list(tn['children']):
@@ -292,7 +305,7 @@ class Filler3:
     def _override_body(self, mod_path, tn, mn, tag, comment_text):
         mp=[e for e in mn['body'] if e.tag==W('w:p')]
         if not mp: return 0
-        news=self.prep(mod_path, mp)
+        news=self._shift_headings(self.prep(mod_path, mp))
         for e in list(tn['body']):
             if e.getparent() is not None: e.getparent().remove(e)
         self.insert_seq(tn['el'], news)
@@ -331,7 +344,7 @@ class Filler3:
         if effectively_empty(tn):
             if not effectively_empty(mn):
                 ctext=None
-                if chapter in self.annotate_fill:
+                if normalize_title(chapter) in self.annotate_fill:
                     ctext=f"模板中该章节（{chapter}）原为空，已按模块库《{chapter}》最新版回填，请人工复核内容是否适用本项目。"
                 return self._fill_node_content(mod_path, tn, mn, tag, ctext)
             return 0
@@ -347,7 +360,7 @@ class Filler3:
             elif ttext and (tflat in mflat) and len(mtext)>len(ttext)+10 and len(mn['body'])>=len(tn['body']):
                 # 包含式升级：模块正文包含模板正文且更完整 -> 覆盖（不批注，属于常规升级）
                 mp=[e for e in mn['body'] if e.tag==W('w:p')]
-                news=self.prep(mod_path, mp)
+                news=self._shift_headings(self.prep(mod_path, mp))
                 for e in list(tn['body']):
                     if e.getparent() is not None: e.getparent().remove(e)
                 self.insert_seq(tn['el'], news)
@@ -375,7 +388,7 @@ class Filler3:
                 if cands and cands[0][0]>=4:
                     _,best=cands[0]
                     seq=self.collect_block(mu)
-                    news=self.prep(mod_path, seq)
+                    news=self._shift_headings(self.prep(mod_path, seq))
                     anchor=best['el']
                     # 先插后删，anchor 失效前完成插入，保证新块仍是"原位置"
                     self.insert_seq(anchor, news)
@@ -387,7 +400,7 @@ class Filler3:
                     continue
                 if mode=='block_sync':
                     seq=self.collect_block(mu)
-                    news=self.prep(mod_path, seq)
+                    news=self._shift_headings(self.prep(mod_path, seq))
                     self.insert_seq(self.chapter_end_anchor(tn), news)
                     matched_keys.add(normalize_title(mu['title']))
                     ins+=len(news)
@@ -395,7 +408,7 @@ class Filler3:
             for mu in um_m:
                 if mode!='block_sync': continue
                 seq=self.collect_block(mu)
-                news=self.prep(mod_path, seq)
+                news=self._shift_headings(self.prep(mod_path, seq))
                 self.insert_seq(self.chapter_end_anchor(tn), news)
                 ins+=len(news)
         return ins
@@ -406,14 +419,15 @@ class Filler3:
             allowed=set(allowed_modules)
             man=[m for m in man if m['模块名称'] in allowed]
         rows=[]
-        chapters=[n for n in self.flat if len(n['path'])==1 and not (n['title'].startswith(('（一）','（二）')) or n['title']=='技术偏差表')]
-        if only: chapters=[ch for ch in chapters if ch['title'] in only]
+        chapters=select_chapter_nodes(self.root, man)
+        if only:
+            only_keys={normalize_title(x) for x in only}
+            chapters=[(ch,mod) for ch,mod in chapters if normalize_title(ch['title']) in only_keys]
         total=len(chapters)
-        for idx,ch in enumerate(chapters):
+        for idx,(ch,mod) in enumerate(chapters):
             if progress: progress(idx, total, ch['title'])
-            mod=match_chapter_module(ch['title'], man)
-            if not mod: continue
-            mode='block_sync' if ch['title'] in self.block_sync else ('preserve' if ch['title'] in self.preserve else 'tree_sync')
+            ck=normalize_title(ch['title'])
+            mode='block_sync' if ck in self.block_sync else ('preserve' if ck in self.preserve else 'tree_sync')
             mp=os.path.join(module_dir,mod['文件'])
             mdoc=Document(mp)
             melems=walk_elements(mdoc)
@@ -426,11 +440,12 @@ class Filler3:
                 mch=next((n for n in mflat if len(n['path'])==1),None)
             if not mch: 
                 rows.append((ch['title'],0,0)); continue
+            self._heading_shift=ch['lvl']-mch['lvl']
             if mode=='preserve':
                 print(f'  [{ch["title"][:26]:28s}] 保留'); rows.append((ch['title'],0,0)); continue
-            annotate_override = ch['title'] in self.override_chapters
-            annotate_roster   = ch['title'] in self.roster_chapters
-            self._strip_pb = ch['title'] in self.strip_pagebreak
+            annotate_override = ck in self.override_chapters
+            annotate_roster   = ck in self.roster_chapters
+            self._strip_pb = ck in self.strip_pagebreak
             ins=self._reconcile(mp, ch, mch, mode, ch['title'], annotate_override, annotate_roster, '')
             rows.append((ch['title'],ins,1))
             print(f'  [{ch["title"][:26]:28s}] 同步 {ins} 元素')

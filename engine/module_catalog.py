@@ -75,17 +75,21 @@ def _template_titles(template_dir):
     titles = []
     for para in doc.paragraphs:
         text = (para.text or '').strip()
-        if text and heading_level(para) == 1:
+        if text and heading_level(para) >= 1:
             titles.append(text)
     _template_order_cache[cache_key] = titles
     return titles
 
 
 def _template_rank(record, titles):
-    target = _norm_title(record.get('匹配标题') or record.get('模块名称'))
+    try:
+        from .matcher import normalize_title as _canonical_title
+    except Exception:
+        _canonical_title = _norm_title
+    target = _canonical_title(record.get('匹配标题') or record.get('模块名称'))
     best_index, best_score = 9999, 0.0
     for index, title in enumerate(titles):
-        normalized = _norm_title(title)
+        normalized = _canonical_title(title)
         score = 1.0 if normalized == target else SequenceMatcher(None, normalized, target).ratio()
         if score > best_score:
             best_index, best_score = index, score
@@ -174,8 +178,11 @@ def load_module_manifest(module_dir, template_dir=None):
         if template_dir:
             titles = _template_titles(template_dir)
             if titles:
-                for rec in result:
-                    rec['排序'] = _template_rank(rec, titles)
+                raw_ranks = [_template_rank(rec, titles) for rec in result]
+                ordered = sorted({rank for rank in raw_ranks if rank < 9999})
+                rank_map = {rank: index + 1 for index, rank in enumerate(ordered)}
+                for rec, rank in zip(result, raw_ranks):
+                    rec['排序'] = rank_map.get(rank, 9999)
 
         if result != existing:
             tmp = manifest_path + '.tmp'

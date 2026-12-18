@@ -12,7 +12,7 @@ from pydantic import BaseModel
 import app.database as db
 import app.sources as sources_cfg
 
-app = FastAPI(title="电网标书模块库管理", version="0.10.0")
+app = FastAPI(title="电网标书模块库管理", version="0.11.0")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(

@@ -2,13 +2,27 @@
 import os, sys, json, argparse
 from docx import Document
 from .core import build_section_tree, walk_elements
-from .matcher import detect_blank_leaves, load_module_manifest, match_modules, match_chapter_module
+from .matcher import (detect_blank_leaves, load_module_manifest, match_modules,
+                      normalize_title, select_chapter_nodes)
 from .filler3 import Filler3
 from .checker import check
 
 def _load_rules():
     rp=os.path.join(os.path.dirname(__file__),'..','config','rules.json')
     return json.load(open(rp,encoding='utf-8')) if os.path.exists(rp) else {}
+
+def _chapter_aware_matches(blanks, matched, unmatched, root, manifest, preserve_keys):
+    """空白叶标题未直接命中、但所属章节已命中的，交给章内递归同步处理，不算未匹配。"""
+    selected=select_chapter_nodes(root, manifest)
+    remaining=[]
+    for item in unmatched:
+        path_keys={normalize_title(p) for p in item['path'] if p}
+        owner=next(((n,m) for n,m in selected if normalize_title(n['title']) in path_keys),None)
+        if owner and normalize_title(owner[0]['title']) not in preserve_keys:
+            matched.append({**item,'module':owner[1],'sim':1.0,'via':'chapter'})
+        else:
+            remaining.append(item)
+    return matched, remaining
 
 def preview(template, module_dir, modules=None):
     """只读匹配预演：解析模板空白与模块匹配，不复制媒体、不写成稿。"""
@@ -18,32 +32,33 @@ def preview(template, module_dir, modules=None):
     if modules is not None:
         allowed={str(name).strip() for name in modules}
         man=[m for m in man if m['模块名称'] in allowed]
-    matched,unmatched=match_modules(blanks, man)
     rules=_load_rules()
-    block_sync=set(rules.get('block_sync',[]))
-    preserve=set(rules.get('preserve',[]))
-    annotate_fill=set(rules.get('回填并批注',[]))
-    override_chapters=set(rules.get('差异覆盖并批注',[]))
-    roster_chapters=set(rules.get('对象更替并批注',[]))
-    strip_pagebreak=set(rules.get('去分页',[]))
-    _,flat=build_section_tree(walk_elements(tdoc))
+    rule_set=lambda key:{normalize_title(x) for x in rules.get(key,[])}
+    block_sync=rule_set('block_sync')
+    preserve=rule_set('preserve')
+    annotate_fill=rule_set('回填并批注')
+    override_chapters=rule_set('差异覆盖并批注')
+    roster_chapters=rule_set('对象更替并批注')
+    strip_pagebreak=rule_set('去分页')
+    root,flat=build_section_tree(walk_elements(tdoc))
+    matched,unmatched=match_modules(blanks, man)
+    matched,unmatched=_chapter_aware_matches(blanks, matched, unmatched, root, man, preserve)
     chapters=[]
-    for node in flat:
-        if len(node['path'])!=1:
-            continue
+    for node,chapter_module in select_chapter_nodes(root, man):
         title=node['title']
-        mode='block_sync' if title in block_sync else ('preserve' if title in preserve else 'tree_sync')
+        ck=normalize_title(title)
+        mode='block_sync' if ck in block_sync else ('preserve' if ck in preserve else 'tree_sync')
         annotations=[]
-        if title in override_chapters: annotations.append('差异覆盖并批注')
-        if title in roster_chapters: annotations.append('对象更替并批注')
-        if title in annotate_fill: annotations.append('回填并批注')
-        if title in strip_pagebreak: annotations.append('去分页')
-        ch_matched=[x for x in matched if x['path'] and x['path'][0]==title]
-        ch_unmatched=[x for x in unmatched if x['path'] and x['path'][0]==title]
-        chapter_module=match_chapter_module(title, man)
+        if ck in override_chapters: annotations.append('差异覆盖并批注')
+        if ck in roster_chapters: annotations.append('对象更替并批注')
+        if ck in annotate_fill: annotations.append('回填并批注')
+        if ck in strip_pagebreak: annotations.append('去分页')
+        ch_keys={ck}
+        ch_matched=[x for x in matched if ch_keys & {normalize_title(p) for p in x['path'] if p}]
+        ch_unmatched=[x for x in unmatched if ch_keys & {normalize_title(p) for p in x['path'] if p}]
         chapters.append({
             'chapter':title,
-            'module':chapter_module['模块名称'] if chapter_module else None,
+            'module':chapter_module['模块名称'],
             'mode':mode,
             'annotations':annotations,
             'matched_count':len(ch_matched),
@@ -59,6 +74,7 @@ def preview(template, module_dir, modules=None):
         'blank_count':len(blanks),
         'matched_count':len(matched),
         'unmatched_count':len(unmatched),
+        'unmatched_blank':['/'.join(x['path']) for x in unmatched],
         'selected_modules':None if modules is None else [m['模块名称'] for m in man],
         'chapters':chapters,
     }
@@ -77,6 +93,7 @@ def run(template, module_dir, out_dir, tag, progress=None, modules=None):
     out_md=os.path.join(out_dir, f'检查报告_{tag}.md')
     out_json=os.path.join(out_dir, f'检查报告_{tag}.json')
     rules=_load_rules()
+    preserve_keys={normalize_title(x) for x in rules.get('preserve',[])}
     # 1) 解析 + 空白识别 + 匹配（生成回填计划）
     tdoc=Document(template)
     blanks=detect_blank_leaves(tdoc)
@@ -85,6 +102,8 @@ def run(template, module_dir, out_dir, tag, progress=None, modules=None):
         allowed={str(name).strip() for name in modules}
         man=[m for m in man if m['模块名称'] in allowed]
     matched,unmatched=match_modules(blanks, man)
+    root,flat=build_section_tree(walk_elements(tdoc))
+    matched,unmatched=_chapter_aware_matches(blanks, matched, unmatched, root, man, preserve_keys)
     plan={'template':template,'modules':module_dir,'blank_count':len(blanks),
           'selected_modules':None if modules is None else [m['模块名称'] for m in man],
           'matched':[{'blank':'/'.join(x['path']),'module':x['module']['模块名称']} for x in matched],

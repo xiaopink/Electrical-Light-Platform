@@ -2,7 +2,8 @@
 import os, re, json, hashlib
 from docx import Document
 from docx.oxml.ns import qn
-from .core import build_section_tree, walk_elements, el_text, el_drawings, el_picts, PLACEHOLDER_RE
+from .core import build_section_tree, walk_elements, el_text, el_drawings, el_picts, has_empty_format_table, PLACEHOLDER_RE
+from .matcher import normalize_title
 
 W=qn
 
@@ -21,13 +22,16 @@ def blank_leaves(flat, drop_shell=False):
     out=[]
     for n in flat:
         if n['children']: continue
+        title=str(n.get('title') or '').strip()
+        if drop_shell and (title.startswith(('（一）','（二）')) or normalize_title(title)=='技术偏差表'):
+            continue
         chars=sum(len(el_text(e)) for e in n['body'] if e.tag==W('w:p'))
         imgs=sum(el_drawings(e)+el_picts(e) for e in n['body'])
         tbls=[e for e in n['body'] if e.tag==W('w:tbl')]
         tabletext=sum(len(el_text(e)) for e in tbls)
-        if chars==0 and imgs==0 and tabletext==0:
+        is_blank = (chars==0 and imgs==0 and tabletext==0) or (imgs==0 and has_empty_format_table(n))
+        if is_blank:
             p='/'.join(n['path'])
-            if drop_shell and p.startswith(SHELL): continue
             out.append(p)
     return out
 
@@ -69,8 +73,14 @@ def check(template_path, output_path, out_md, out_json, preserved=None, override
     td=Document(template_path); od=Document(output_path)
     tr,tf=build_section_tree(walk_elements(td)); orr,of=build_section_tree(walk_elements(od))
     tb=blank_leaves(tf, drop_shell=True); ob_all=blank_leaves(of, drop_shell=True)
-    ob=[x for x in ob_all if x.split('/')[0] not in preserved]
-    preserved_blank=[x for x in ob_all if x.split('/')[0] in preserved]
+    preserved_keys={normalize_title(x) for x in preserved}
+    covered_keys={normalize_title(x) for x in covered_chapters}
+    def path_titles(path):
+        return [normalize_title(part) for part in str(path).split('/') if part]
+    def is_protected(path, keys):
+        return any(part in keys for part in path_titles(path))
+    ob=[x for x in ob_all if not is_protected(x, preserved_keys)]
+    preserved_blank=[x for x in ob_all if is_protected(x, preserved_keys)]
     tpl_texts=set()
     for n in tf:
         for t in subtree_text(n): tpl_texts.add(hashlib.md5(t.encode()).hexdigest())
@@ -80,7 +90,7 @@ def check(template_path, output_path, out_md, out_json, preserved=None, override
         for t in subtree_text(n): out_hashes.add(hashlib.md5(t.encode()).hexdigest())
     for n in tf:
         if n['children']: continue
-        if n['path'] and n['path'][0] in covered_chapters: continue
+        if any(normalize_title(part) in covered_keys for part in n['path']): continue
         if blank_leaves([n]): continue
         for t in subtree_text(n):
             if hashlib.md5(t.encode()).hexdigest() not in out_hashes:

@@ -40,6 +40,48 @@ def is_placeholder_text(s):
     if len(s) <= 6 and PLACEHOLDER_RE.search(s): return True
     return False
 
+def table_cell_texts(tr):
+    return [''.join(t.text or '' for t in tc.iter(qn('w:t'))).strip() for tc in tr.findall(qn('w:tc'))]
+
+def table_row_sig(tr):
+    """表格表头签名：忽略空白、括号和常见标点差异。"""
+    text = ''.join(table_cell_texts(tr))
+    text = re.sub(r'[\s\u3000【】\[\]（）()<>《》，,。；;：:、/\\\-—_]+', '', text)
+    return text.lower()
+
+def table_has_picture(tbl):
+    return bool(tbl.findall('.//' + qn('w:drawing')) or tbl.findall('.//' + qn('w:pict')))
+
+def table_data_state(tbl):
+    """返回 (有数据行数, 数据行总数)。整行同文的合并说明行不计入。"""
+    trs = tbl.findall(qn('w:tr'))
+    if len(trs) < 2:
+        return 0, 0
+    filled = total = 0
+    for tr in trs[1:]:
+        cells = table_cell_texts(tr)
+        nonempty = [c for c in cells if c]
+        # 合并备注/汇总/编制说明行：只有一个不同文本，不是数据行
+        if nonempty and len(set(nonempty)) == 1:
+            continue
+        total += 1
+        if nonempty:
+            filled += 1
+    return filled, total
+
+def table_is_empty_format(tbl):
+    """仅表头/格式说明、没有数据行的空表，视为待填充格式表。"""
+    if table_has_picture(tbl):
+        return False
+    trs = tbl.findall(qn('w:tr'))
+    if len(trs) < 2:
+        return False
+    filled, total = table_data_state(tbl)
+    return total > 0 and filled == 0
+
+def has_empty_format_table(node):
+    return any(e.tag == qn('w:tbl') and table_is_empty_format(e) for e in node.get('body', []))
+
 def walk_elements(doc):
     """按文档顺序产出 body 子元素列表 (lvl, text, element) ; lvl=0 正文,-1 表格,-2 其它"""
     out=[]
@@ -61,6 +103,10 @@ def build_section_tree(elements):
     stack=[root]
     for lvl,text,el in elements:
         if lvl>=1:
+            if not text:
+                # 空白标题只当作排版段落，不生成章节节点
+                stack[-1]['body'].append(el)
+                continue
             node={'title':text,'lvl':lvl,'body':[],'children':[],'el':el,'path':None}
             # 找到父节点：向上退至 lvl 更小的最近节点
             while stack and stack[-1]['lvl']>=lvl:
