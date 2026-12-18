@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { apiFetch, extractErrorMessage } from '../api'
 
 const API = '/api'
 
@@ -21,10 +22,10 @@ export default function DeleteModuleDialog({ moduleName, source = '', sourceName
     setBusy(true); setError('')
     let result = null
     try {
-      const r = await fetch(`${API}/modules/${encodeURIComponent(moduleName)}?source=${encodeURIComponent(source)}`, { method: 'DELETE' })
+      const r = await apiFetch(`${API}/modules/${encodeURIComponent(moduleName)}?source=${encodeURIComponent(source)}`, { method: 'DELETE' })
       let data = {}
       try { data = await r.json() } catch { /* 非 JSON 错误响应 */ }
-      if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `删除失败（${r.status}）`)
+      if (!r.ok) throw new Error(extractErrorMessage(data, `删除失败（${r.status}）`))
       result = data
     } catch (err) {
       setError(err.message || '删除模块失败')

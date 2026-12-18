@@ -44,12 +44,35 @@ CREATE TABLE IF NOT EXISTS change_logs (
     detail TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,        -- 登录账号（小写字母/数字/下划线，3~32位）
+    display_name TEXT UNIQUE NOT NULL,    -- 展示姓名（与模块 keeper 对齐）
+    password_hash TEXT NOT NULL,          -- scrypt 密码哈希
+    role TEXT NOT NULL DEFAULT 'member',  -- 'admin' | 'member'
+    is_active INTEGER NOT NULL DEFAULT 1, -- 1启用 / 0停用
+    must_change_password INTEGER NOT NULL DEFAULT 1,
+    last_login_at TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,          -- session token 的 sha256
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,             -- ISO 过期时间
+    created_at TEXT NOT NULL
+);
 """
 
 def get_conn():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
     return conn
 
 def init_db():
@@ -378,6 +401,174 @@ def add_version(name, version, keeper, log, file='', source='local'):
             return row['id']
         finally:
             conn.close()
+
+def user_count():
+    conn = get_conn()
+    try:
+        return conn.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+    finally:
+        conn.close()
+
+
+def count_active_admins():
+    conn = get_conn()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND is_active=1").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def get_user_by_id(user_id):
+    conn = get_conn()
+    try:
+        row = conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_user_by_username(username):
+    conn = get_conn()
+    try:
+        row = conn.execute('SELECT * FROM users WHERE username=?', (str(username or '').strip().lower(),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_user_by_display_name(display_name):
+    conn = get_conn()
+    try:
+        row = conn.execute('SELECT * FROM users WHERE display_name=?', (str(display_name or '').strip(),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_users():
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM users ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, is_active DESC, id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def create_user(username, display_name, password_hash, role='member', is_active=1, must_change_password=1):
+    with _lock:
+        conn = get_conn()
+        try:
+            cur = conn.execute(
+                '''INSERT INTO users(username, display_name, password_hash, role, is_active, must_change_password, created_at)
+                   VALUES (?,?,?,?,?,?,?)''',
+                (username, display_name, password_hash, role, int(bool(is_active)), int(bool(must_change_password)), now()),
+            )
+            conn.commit()
+            row = conn.execute('SELECT * FROM users WHERE id=?', (cur.lastrowid,)).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+
+def update_user(user_id, updates):
+    allowed = ('display_name', 'role', 'is_active', 'must_change_password')
+    sets = []
+    values = []
+    for col in allowed:
+        if col not in updates:
+            continue
+        val = updates[col]
+        if col in ('is_active', 'must_change_password'):
+            val = int(bool(val))
+        sets.append(f'{col}=?')
+        values.append(val)
+    if not sets:
+        return get_user_by_id(user_id)
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id=?", values + [user_id])
+            conn.commit()
+            row = conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
+def update_user_password(user_id, password_hash, must_change_password=0):
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute(
+                'UPDATE users SET password_hash=?, must_change_password=? WHERE id=?',
+                (password_hash, int(bool(must_change_password)), user_id),
+            )
+            conn.commit()
+            row = conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
+def update_last_login(user_id):
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute('UPDATE users SET last_login_at=? WHERE id=?', (now(), user_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def create_session(token_hash, user_id, expires_at):
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute(
+                'INSERT OR REPLACE INTO sessions(token_hash, user_id, expires_at, created_at) VALUES (?,?,?,?)',
+                (token_hash, user_id, expires_at, now()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_session_with_user(token_hash):
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            '''SELECT s.token_hash, s.expires_at, u.*
+               FROM sessions s
+               JOIN users u ON u.id = s.user_id
+               WHERE s.token_hash=?''',
+            (token_hash,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_session(token_hash):
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute('DELETE FROM sessions WHERE token_hash=?', (token_hash,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def delete_user_sessions(user_id):
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     init_db()

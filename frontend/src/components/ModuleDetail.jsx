@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
+import { apiFetch, extractErrorMessage } from '../api'
 import { formatFileSize } from '../fileSize'
 import DeleteModuleDialog from './DeleteModuleDialog'
 
 const API = '/api'
 
-export default function ModuleDetail({ name, source = '', sourceName = '模块库', onBack, onRename, onDeleted }) {
+export default function ModuleDetail({ name, source = '', sourceName = '模块库', currentUser, onBack, onRename, onDeleted }) {
   const [d, setD] = useState(null)
-  const [form, setForm] = useState({ version: '', keeper: '', log: '' })
+  const [form, setForm] = useState({ version: '', log: '' })
   const [file, setFile] = useState(null)
   const [msg, setMsg] = useState('')
   const [notice, setNotice] = useState('')
@@ -24,10 +25,13 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
   const [metaKeepers, setMetaKeepers] = useState([])
   const fileRef = useRef(null)
 
+  const isAdmin = currentUser?.role === 'admin'
+  const myName = String(currentUser?.display_name || '').trim()
+
   useEffect(() => {
     let cancelled = false
-    fetch(`${API}/modules/${encodeURIComponent(name)}?source=${encodeURIComponent(source)}`)
-      .then(r => r.json())
+    apiFetch(`${API}/modules/${encodeURIComponent(name)}?source=${encodeURIComponent(source)}`, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
       .then(data => {
         if (cancelled) return
         setD(data)
@@ -35,6 +39,7 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
         setZoom(false)
         setEditingMeta(false)
       })
+      .catch(() => { /* ignore */ })
     return () => { cancelled = true }
   }, [name, source])
 
@@ -51,8 +56,8 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
     })
     setEditingMeta(true)
     Promise.all([
-      fetch(`${API}/modules/categories?source=${encodeURIComponent(source)}`, { cache: 'no-store' }).then(r => r.ok ? r.json() : []),
-      fetch(`${API}/modules/keepers?source=${encodeURIComponent(source)}`, { cache: 'no-store' }).then(r => r.ok ? r.json() : []),
+      apiFetch(`${API}/modules/categories?source=${encodeURIComponent(source)}`, { cache: 'no-store' }).then(r => r.ok ? r.json() : []),
+      apiFetch(`${API}/modules/keepers?source=${encodeURIComponent(source)}`, { cache: 'no-store' }).then(r => r.ok ? r.json() : []),
     ]).then(([cats, ks]) => {
       setMetaCategories(Array.isArray(cats) ? cats : [])
       setMetaKeepers(Array.isArray(ks) ? ks : [])
@@ -63,12 +68,15 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
     e.preventDefault()
     setMetaBusy(true); setMetaError(''); setNotice('')
     try {
-      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/meta?source=${encodeURIComponent(source)}`, {
+      const payload = isAdmin
+        ? metaForm
+        : { category: metaForm.category, summary: metaForm.summary }
+      const r = await apiFetch(`${API}/modules/${encodeURIComponent(d.module.name)}/meta?source=${encodeURIComponent(source)}`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(metaForm),
+        body: JSON.stringify(payload),
       })
-      const data = await r.json()
-      if (!r.ok) throw new Error(data.detail || String(r.status))
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(extractErrorMessage(data, String(r.status)))
       setD(data)
       setEditingMeta(false)
       setNotice('模块信息已保存')
@@ -84,12 +92,12 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
     if (!newName.trim()) { setMsg('请输入新的模块名称'); return }
     setBusy(true); setMsg(''); setNotice('')
     try {
-      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rename?source=${encodeURIComponent(source)}`, {
+      const r = await apiFetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rename?source=${encodeURIComponent(source)}`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: newName.trim() }),
       })
-      const data = await r.json()
-      if (!r.ok) throw new Error(data.detail || String(r.status))
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(extractErrorMessage(data, String(r.status)))
       setD(data)
       setRenaming(false)
       setNewName('')
@@ -109,17 +117,19 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
     setBusy(true); setMsg(''); setNotice('')
     try {
       const params = new URLSearchParams({
-        version: form.version.trim(), keeper: form.keeper.trim(), log: form.log.trim(), filename: file.name,
+        version: form.version.trim(),
+        log: form.log.trim(),
+        filename: file.name,
       })
-      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/versions/upload?${params}&source=${encodeURIComponent(source)}`, {
+      const r = await apiFetch(`${API}/modules/${encodeURIComponent(d.module.name)}/versions/upload?${params}&source=${encodeURIComponent(source)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
         body: file,
       })
-      const data = await r.json()
-      if (!r.ok) throw new Error(data.detail || String(r.status))
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(extractErrorMessage(data, String(r.status)))
       setD(data)
-      setForm({ version: '', keeper: '', log: '' })
+      setForm({ version: '', log: '' })
       setFile(null)
       if (fileRef.current) fileRef.current.value = ''
       setNotice(`版本 ${data.module.active_version} 已上传并覆盖当前模块文件`)
@@ -136,9 +146,9 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
     if (!window.confirm(`确定回滚到 ${target.version} 吗？\n当前上传的文件会被上一版覆盖，回滚备份仅保留一轮。`)) return
     setBusy(true); setMsg(''); setNotice('')
     try {
-      const r = await fetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rollback?source=${encodeURIComponent(source)}`, { method: 'POST' })
-      const data = await r.json()
-      if (!r.ok) throw new Error(data.detail || String(r.status))
+      const r = await apiFetch(`${API}/modules/${encodeURIComponent(d.module.name)}/rollback?source=${encodeURIComponent(source)}`, { method: 'POST' })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(extractErrorMessage(data, String(r.status)))
       setD(data)
       setNotice(`已回滚到版本 ${data.module.active_version}`)
     } catch (err) {
@@ -150,6 +160,8 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
 
   if (!d) return <div className="card glass-top">加载中…</div>
   const m = d.module
+  const isOwner = Boolean(myName && m.keeper && m.keeper.trim() === myName)
+  const canMaintain = isAdmin || isOwner
   const thumbKey = `${m.active_version}-${m.file}-${m.size_kb}-${m.updated_at}`
   const thumbUrl = `${API}/modules/${encodeURIComponent(m.name)}/thumbnail?source=${encodeURIComponent(source)}&v=${encodeURIComponent(thumbKey)}`
 
@@ -160,7 +172,7 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
         <div className="module-overview">
           <div className="module-overview-main">
             <div className="module-title-row">
-              {renaming ? (
+              {renaming && isAdmin ? (
                 <form className="rename-form" onSubmit={rename}>
                   <input autoFocus value={newName} onChange={e => setNewName(e.target.value)} placeholder="输入新的模块名称" />
                   <button className="btn" type="submit" disabled={busy}>保存</button>
@@ -169,14 +181,26 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
               ) : (
                 <>
                   <h2>{m.name}</h2>
-                  <button className="icon-btn" onClick={() => { setEditingMeta(false); setMetaError(''); setRenaming(true); setNewName(m.name); setMsg(''); setNotice('') }}>✎ 修改名称</button>
-                  {!editingMeta && <button className="icon-btn" type="button" onClick={() => openMeta(m)}>✎ 编辑信息</button>}
-                  <button className="icon-btn danger module-delete-btn" type="button" onClick={() => { setDeleteOpen(true); setMsg(''); setNotice('') }}>删除模块</button>
+                  {isOwner && <span className="mine-badge">我负责</span>}
+                  {isAdmin && (
+                    <button className="icon-btn" onClick={() => { setEditingMeta(false); setMetaError(''); setRenaming(true); setNewName(m.name); setMsg(''); setNotice('') }}>✎ 修改名称</button>
+                  )}
+                  {canMaintain && !editingMeta && (
+                    <button className="icon-btn" type="button" onClick={() => openMeta(m)}>✎ 编辑信息</button>
+                  )}
+                  {isAdmin && (
+                    <button className="icon-btn danger module-delete-btn" type="button" onClick={() => { setDeleteOpen(true); setMsg(''); setNotice('') }}>删除模块</button>
+                  )}
                 </>
               )}
             </div>
+            {!canMaintain && (
+              <div className="readonly-banner">
+                当前为只读模式：此模块由 <b>{m.keeper || '未指定'}</b> 负责维护，您可查看详情与历史记录并在一键成稿中引用。
+              </div>
+            )}
             {notice && <div className="success-note">✓ {notice}</div>}
-            {editingMeta ? (
+            {editingMeta && canMaintain ? (
               <form className="meta-edit-form" onSubmit={saveMeta}>
                 <div className="meta-form-grid">
                   <label><span className="field-label">分类</span>
@@ -184,15 +208,28 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
                       placeholder="留空为「待分类」" onChange={e => setMetaForm({ ...metaForm, category: e.target.value })} />
                     <datalist id="meta-category-options">{metaCategories.map(c => <option key={c} value={c} />)}</datalist>
                   </label>
-                  <label><span className="field-label">维护人</span>
-                    <input list="meta-keeper-options" value={metaForm.keeper} maxLength={40}
-                      placeholder="留空为「待指定」" onChange={e => setMetaForm({ ...metaForm, keeper: e.target.value })} />
+                  <label>
+                    <span className="field-label">维护人 {!isAdmin && <span className="optional">仅超管可改</span>}</span>
+                    <input
+                      list="meta-keeper-options"
+                      value={metaForm.keeper}
+                      maxLength={40}
+                      disabled={!isAdmin}
+                      placeholder="留空为「待指定」"
+                      onChange={e => setMetaForm({ ...metaForm, keeper: e.target.value })}
+                    />
                     <datalist id="meta-keeper-options">{metaKeepers.map(k => <option key={k} value={k} />)}</datalist>
                   </label>
                 </div>
-                <label><span className="field-label">匹配标题</span>
-                  <input value={metaForm.match_title} maxLength={120} placeholder="用于匹配模板章节；留空时按模块名称匹配"
-                    onChange={e => setMetaForm({ ...metaForm, match_title: e.target.value })} />
+                <label>
+                  <span className="field-label">匹配标题 {!isAdmin && <span className="optional">仅超管可改</span>}</span>
+                  <input
+                    value={metaForm.match_title}
+                    maxLength={120}
+                    disabled={!isAdmin}
+                    placeholder="用于匹配模板章节；留空时按模块名称匹配"
+                    onChange={e => setMetaForm({ ...metaForm, match_title: e.target.value })}
+                  />
                 </label>
                 <label><span className="field-label">概要</span>
                   <textarea rows={2} maxLength={1000} value={metaForm.summary} placeholder="模块内容与适用场景说明"
@@ -203,7 +240,9 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
                   <button className="btn" type="submit" disabled={metaBusy}>{metaBusy ? '保存中…' : '保存信息'}</button>
                   <button className="btn secondary" type="button" disabled={metaBusy}
                     onClick={() => { setEditingMeta(false); setMetaError('') }}>取消</button>
-                  <span className="muted">分类、维护人、概要与匹配标题会同步写入清单与数据库。</span>
+                  <span className="muted">
+                    {isAdmin ? '分类、维护人、概要与匹配标题会同步写入清单与数据库。' : '分类与概要会同步写入清单与数据库。'}
+                  </span>
                 </div>
               </form>
             ) : (
@@ -212,6 +251,7 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
                   <span className="badge">{m.category}</span>
                   <span>当前版本：<b>{m.active_version || 'v1'}</b></span>
                   <span>维护人：<b>{m.keeper || '—'}</b></span>
+                  <span>匹配标题：<b>{m.match_title || '（按模块名称匹配）'}</b></span>
                   <span>更新日期：<b>{m.updated_at}</b></span>
                   <span>文件：{m.file}</span>
                 </div>
@@ -237,37 +277,41 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
         </div>
       </div>
 
-      <div className="card glass-top">
-        <h3 style={{ marginTop: 0 }}>上传新版本（自动覆盖当前模块文件）</h3>
-        <form onSubmit={upload}>
-          <div className="version-form-grid">
-            <label>版本号 <input placeholder="例如 v2" value={form.version} onChange={e => setForm({ ...form, version: e.target.value })} /></label>
-            <label>维护人 <input placeholder="留空沿用当前维护人" value={form.keeper} onChange={e => setForm({ ...form, keeper: e.target.value })} /></label>
-            <label className="file-upload-label">模块文件（.docx）
-              <input
-                ref={fileRef} type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                onChange={e => setFile(e.target.files?.[0] || null)} />
-              <span className="file-upload-name">{file ? `${file.name} · ${formatFileSize(file.size / 1024)}` : '点击选择要覆盖上传的 Word 文档'}</span>
-            </label>
-          </div>
-          <label>更新日志</label>
-          <textarea rows={2} placeholder="说明本次更新的主要内容" value={form.log} onChange={e => setForm({ ...form, log: e.target.value })} />
-          <div className="upload-actions">
-            <button className="btn" type="submit" disabled={busy}>{busy ? '上传并同步中…' : '上传并覆盖当前版本'}</button>
-            <span className="muted">上传成功后旧文件自动备份，可执行一次一键回滚。</span>
-          </div>
-        </form>
-        {msg && <p className="form-error">{msg}</p>}
-        {d.rollback && (
-          <div className="rollback-banner">
-            <div>
-              <b>可一键回滚至 {d.rollback.version}</b>
-              <span className="muted"> · 备份时间 {d.rollback.created_at}，当前文件 {m.file}</span>
+      {canMaintain && (
+        <div className="card glass-top">
+          <h3 style={{ marginTop: 0 }}>上传新版本（自动覆盖当前模块文件）</h3>
+          <form onSubmit={upload}>
+            <div className="version-form-grid">
+              <label>版本号 <input placeholder="例如 v2" value={form.version} onChange={e => setForm({ ...form, version: e.target.value })} /></label>
+              <label>操作人（自动记录）
+                <input value={myName || '—'} disabled readOnly />
+              </label>
+              <label className="file-upload-label">模块文件（.docx）
+                <input
+                  ref={fileRef} type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  onChange={e => setFile(e.target.files?.[0] || null)} />
+                <span className="file-upload-name">{file ? `${file.name} · ${formatFileSize(file.size / 1024)}` : '点击选择要覆盖上传的 Word 文档'}</span>
+              </label>
             </div>
-            <button className="btn secondary" type="button" disabled={busy} onClick={rollback}>↩ 一键回滚</button>
-          </div>
-        )}
-      </div>
+            <label>更新日志</label>
+            <textarea rows={2} placeholder="说明本次更新的主要内容" value={form.log} onChange={e => setForm({ ...form, log: e.target.value })} />
+            <div className="upload-actions">
+              <button className="btn" type="submit" disabled={busy}>{busy ? '上传并同步中…' : '上传并覆盖当前版本'}</button>
+              <span className="muted">上传成功后旧文件自动备份，可执行一次一键回滚。</span>
+            </div>
+          </form>
+          {msg && <p className="form-error">{msg}</p>}
+          {d.rollback && (
+            <div className="rollback-banner">
+              <div>
+                <b>可一键回滚至 {d.rollback.version}</b>
+                <span className="muted"> · 备份时间 {d.rollback.created_at}，当前文件 {m.file}</span>
+              </div>
+              <button className="btn secondary" type="button" disabled={busy} onClick={rollback}>↩ 一键回滚</button>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="card glass-top">
         <h3 style={{ marginTop: 0 }}>版本历史（{d.versions.length}）</h3>
@@ -300,7 +344,7 @@ export default function ModuleDetail({ name, source = '', sourceName = '模块�
           </div>
         </div>
       )}
-      {deleteOpen && (
+      {deleteOpen && isAdmin && (
         <DeleteModuleDialog
           moduleName={m.name} source={source} sourceName={sourceName}
           onClose={() => setDeleteOpen(false)} onDeleted={() => { setDeleteOpen(false); onDeleted?.() }}

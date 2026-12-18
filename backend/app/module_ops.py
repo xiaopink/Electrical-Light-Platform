@@ -245,6 +245,64 @@ def update_module_meta(module_dir, backup_root, template_dir, name, updates, sou
         return 'ok', '', detail_payload(name, backup_root, source)
 
 
+def transfer_modules(module_dir, backup_root, template_dir, module_names, target_keeper, source='local', operator_name='超级管理员'):
+    """批量转交模块归属（维护人），原子同步 manifest 与 SQLite 并记录变更日志。"""
+    try:
+        target = _clean_short_text(target_keeper, '目标维护人', 40)
+        if not target:
+            raise ValueError('请选择目标维护人')
+    except ValueError as exc:
+        return 'invalid', str(exc), None
+    names = list(dict.fromkeys(str(n or '').strip() for n in (module_names or []) if str(n or '').strip()))
+    if not names:
+        return 'invalid', '请至少选择一个需要转交的模块', None
+
+    with ADMIN_LOCK:
+        directory = Path(module_dir)
+        manifest_path = directory / 'manifest.json'
+        if not directory.is_dir():
+            return 'missing_file', '模块库目录不存在', None
+        if not os.access(directory, os.W_OK):
+            return 'missing_file', '当前模块库目录不可写（网盘未连接或无写入权限）', None
+        try:
+            old_manifest = manifest_path.read_bytes() if manifest_path.exists() else None
+        except OSError as exc:
+            return 'error', f'无法读取模块清单：{exc}', None
+
+        load_module_manifest(module_dir, template_dir=template_dir)
+        all_rows = {row['name']: row for row in db.all_modules(source)}
+        missing = [n for n in names if n not in all_rows]
+        if missing:
+            return 'not_found', f"模块不存在：{'、'.join(missing[:5])}", None
+
+        transferred = []
+        try:
+            for name in names:
+                row = all_rows[name]
+                old_keeper = str(row.get('keeper') or '')
+                if old_keeper == target:
+                    continue
+                patch_manifest_record(module_dir, row['file'], {
+                    '维护人': target,
+                    '更新日期': _today(),
+                })
+                db.update_module_meta(name, source, {'keeper': target})
+                transferred.append({'name': name, 'from': old_keeper, 'to': target})
+            records = load_module_manifest(module_dir, template_dir=template_dir)
+            db.sync_modules(records, source)
+        except Exception as exc:
+            try:
+                if old_manifest is not None:
+                    manifest_path.write_bytes(old_manifest)
+                restored = load_module_manifest(module_dir, template_dir=template_dir)
+                if restored:
+                    db.sync_modules(restored, source)
+            except Exception:
+                pass
+            return 'error', f'转交模块失败：{exc}', None
+        return 'ok', '', {'transferred': transferred, 'count': len(transferred), 'target_keeper': target, 'operator': operator_name}
+
+
 def rename_module(module_dir, backup_root, template_dir, old_name, new_name, source='local'):
     try:
         new_name = _clean_name(new_name)

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { apiFetch, extractErrorMessage } from '../api'
 import { defaultModuleNames, groupModules, synchronizeModuleSelection } from '../moduleSync'
 
 const API = '/api'
@@ -15,7 +16,9 @@ const splitAction = text => {
   return idx > 0 && idx <= 8 ? [value.slice(0, idx), value.slice(idx + 1)] : ['自动改动', value]
 }
 
-export default function FillView({ source = '' }) {
+export default function FillView({ source = '', currentUser }) {
+  const isAdmin = currentUser?.role === 'admin'
+  const canManageJob = item => isAdmin || (item?.created_by_id != null && item.created_by_id === currentUser?.id)
   const [dir, setDir] = useState(() => localStorage.getItem('tpl_dir') || '')
   const [tpls, setTpls] = useState({ dir: '', exists: false, items: [] })
   const [selected, setSelected] = useState([])
@@ -42,16 +45,16 @@ export default function FillView({ source = '' }) {
   const previewSeq = useRef(0)
   const previewKey = useRef('')
 
-  const fetchHistory = () => fetch(`${API}/fill/history`).then(r => r.json()).catch(() => [])
+  const fetchHistory = () => apiFetch(`${API}/fill/history`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : [])).catch(() => [])
   const downloadUrl = (id, kind) => `${API}/fill/${id}/download?kind=${kind}`
 
   const revealJob = async id => {
     setJobMsg('')
     try {
-      const r = await fetch(`${API}/fill/${id}/reveal`, { method: 'POST' })
+      const r = await apiFetch(`${API}/fill/${id}/reveal`, { method: 'POST' })
       if (!r.ok) {
         const e = await r.json().catch(() => ({}))
-        setJobMsg('打开文件夹失败：' + (e.detail || r.status))
+        setJobMsg('打开文件夹失败：' + extractErrorMessage(e, String(r.status)))
       }
     } catch (e) {
       setJobMsg('打开文件夹失败：' + e.message)
@@ -64,13 +67,13 @@ export default function FillView({ source = '' }) {
     const seq = ++previewSeq.current
     setPreviewBusy(true); setMsg('')
     try {
-      const r = await fetch(`${API}/fill/preview`, {
+      const r = await apiFetch(`${API}/fill/preview`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ templates: selected, modules: selectedModules, source }),
       })
-      const data = await r.json()
-      if (!r.ok) throw new Error(data.detail || String(r.status))
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(extractErrorMessage(data, String(r.status)))
       if (previewSeq.current === seq) setPreview(data)
     } catch (e) {
       if (previewSeq.current === seq) setMsg('匹配预览失败：' + e.message)
@@ -124,7 +127,7 @@ export default function FillView({ source = '' }) {
     const loadModules = () => {
       if (inFlight) return
       inFlight = true
-      fetch(`${API}/modules?source=${encodeURIComponent(source)}`, { cache: 'no-store' })
+      apiFetch(`${API}/modules?source=${encodeURIComponent(source)}`, { cache: 'no-store' })
         .then(r => {
           if (!r.ok) throw new Error(String(r.status))
           return r.json()
@@ -168,7 +171,7 @@ export default function FillView({ source = '' }) {
     const params = new URLSearchParams()
     if (d) params.set('dir', d)
     setScanMsg('扫描中…')
-    const r = await fetch(`${API}/templates${params.toString() ? '?' + params : ''}`)
+    const r = await apiFetch(`${API}/templates${params.toString() ? '?' + params : ''}`)
     const j = await r.json()
     setTpls(j)
     if (j.exists === false) { setScanMsg(`目录不存在：${j.dir}`); setSelected([]) }
@@ -191,13 +194,13 @@ export default function FillView({ source = '' }) {
     if (!selectedModules.length) { setMsg('请至少勾选一个填充模块'); return }
     setMsg(''); setJobMsg('')
     try {
-      const r = await fetch(`${API}/fill/batch`, {
+      const r = await apiFetch(`${API}/fill/batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ templates: selected, modules: selectedModules, out_dir: 'outputs', source }),
       })
-      const j = await r.json()
-      if (!r.ok) { setMsg('启动失败：' + (j.detail || JSON.stringify(j))); return }
+      const j = await r.json().catch(() => ({}))
+      if (!r.ok) { setMsg('启动失败：' + extractErrorMessage(j, String(r.status))); return }
       const first = j.jobs && j.jobs[0]
       if (first) setJob(first)
       setHistory(await fetchHistory())
@@ -209,10 +212,10 @@ export default function FillView({ source = '' }) {
 
   const cancelJob = async id => {
     try {
-      const r = await fetch(`${API}/fill/${id}/cancel`, { method: 'POST' })
+      const r = await apiFetch(`${API}/fill/${id}/cancel`, { method: 'POST' })
       if (!r.ok) {
         const e = await r.json().catch(() => ({}))
-        setMsg('取消失败：' + (e.detail || r.status))
+        setMsg('取消失败：' + extractErrorMessage(e, String(r.status)))
         return
       }
       const list = await fetchHistory()
@@ -225,10 +228,10 @@ export default function FillView({ source = '' }) {
     const target = history.find(h => h.id === id)
     if (!window.confirm(`确定删除“${target?.tag || id}”的历史记录吗？\n只删除任务信息，不删除已生成的成稿和检查报告。`)) return
     try {
-      const r = await fetch(`${API}/fill/${id}`, { method: 'DELETE' })
+      const r = await apiFetch(`${API}/fill/${id}`, { method: 'DELETE' })
       if (!r.ok) {
         const e = await r.json().catch(() => ({}))
-        setMsg('删除失败：' + (e.detail || r.status))
+        setMsg('删除失败：' + extractErrorMessage(e, String(r.status)))
         return
       }
       const list = await fetchHistory()
@@ -464,6 +467,7 @@ export default function FillView({ source = '' }) {
           <div className="stats">
             <span>模板 <b>{fileName(job.template)}</b></span>
             <span>状态 <b>{STATE_LABEL[job.state] || job.state}</b></span>
+            {job.created_by_name && <span>发起人 <b>{job.created_by_name}</b></span>}
             {Array.isArray(job.modules) && <span>模块 <b>{job.modules.length} 个</b></span>}
             {job.out_docx && <span>成稿 <b>{fileName(job.out_docx)}</b></span>}
           </div>
@@ -571,9 +575,9 @@ export default function FillView({ source = '' }) {
               <span className="queue-pos">第 {q.queue_pos ?? i + 1} 位</span>
               <div className="queue-info">
                 <b>{q.tag || q.id}</b>
-                <span className="muted">{fileName(q.template)}</span>
+                <span className="muted">{fileName(q.template)}{q.created_by_name ? ` · ${q.created_by_name}` : ''}</span>
               </div>
-              <button className="icon-btn" onClick={() => cancelJob(q.id)}>取消</button>
+              {canManageJob(q) && <button className="icon-btn" onClick={() => cancelJob(q.id)}>取消</button>}
             </div>
           ))}
         </div>
@@ -635,6 +639,7 @@ export default function FillView({ source = '' }) {
                     </div>
                     <div className="task-meta" title={h.template}>{fileName(h.template)}</div>
                     <div className="task-meta">
+                      {h.created_by_name ? `${h.created_by_name} · ` : ''}
                       {Array.isArray(h.modules) ? `模块 ${h.modules.length} 个` : '全部模块'}
                       {h.out_docx ? ` · ${fileName(h.out_docx)}` : ''}
                       {h.state === 'queued' && h.queue_pos ? ` · 第 ${h.queue_pos} 位` : ''}
@@ -651,8 +656,8 @@ export default function FillView({ source = '' }) {
                         <a className="icon-btn link-btn" href={downloadUrl(h.id, 'report')} title="下载检查报告" onClick={e => e.stopPropagation()}>报告</a>
                       </>
                     )}
-                    {h.state === 'queued' && <button className="icon-btn" onClick={e => { e.stopPropagation(); cancelJob(h.id) }}>取消</button>}
-                    {['done', 'error', 'cancelled'].includes(h.state) && (
+                    {h.state === 'queued' && canManageJob(h) && <button className="icon-btn" onClick={e => { e.stopPropagation(); cancelJob(h.id) }}>取消</button>}
+                    {['done', 'error', 'cancelled'].includes(h.state) && canManageJob(h) && (
                       <button className="icon-btn danger" onClick={e => { e.stopPropagation(); deleteJob(h.id) }}>删除</button>
                     )}
                   </div>

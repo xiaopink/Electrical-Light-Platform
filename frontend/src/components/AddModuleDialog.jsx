@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { apiFetch, extractErrorMessage } from '../api'
 import { formatFileSize } from '../fileSize'
 
 const API = '/api'
@@ -46,14 +47,14 @@ export default function AddModuleDialog({ source = '', sourceName = '模块库',
         filename: file.name,
         source,
       })
-      const r = await fetch(`${API}/modules?${params}`, {
+      const r = await apiFetch(`${API}/modules?${params}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
         body: file,
       })
       let data = {}
       try { data = await r.json() } catch { /* 非 JSON 错误响应 */ }
-      if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `上传失败（${r.status}）`)
+      if (!r.ok) throw new Error(extractErrorMessage(data, `上传失败（${r.status}）`))
       onAdded?.(data)
     } catch (err) {
       setError(err.message || '新增模块失败')

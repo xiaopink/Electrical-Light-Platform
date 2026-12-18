@@ -83,7 +83,7 @@ def _ensure_worker_locked():
     _worker.start()
 
 
-def start(template, module_dir, out_dir, tag, modules=None, source='local'):
+def start(template, module_dir, out_dir, tag, modules=None, source='local', created_by_id=None, created_by_name=''):
     """把任务加入队列，由单 worker 串行执行；返回任务快照。"""
     _load_once()
     job_id = uuid.uuid4().hex[:12]
@@ -93,6 +93,8 @@ def start(template, module_dir, out_dir, tag, modules=None, source='local'):
            "template": template, "module_dir": module_dir,
            "out_dir": out_dir, "tag": tag,
            "source": source,
+           "created_by_id": created_by_id,
+           "created_by_name": created_by_name or "",
            "modules": None if modules is None else list(modules),
            "created": now, "started": None, "finished": None,
            "progress": {"pct": 0, "stage": "排队中", "detail": "", "updated": ts},
