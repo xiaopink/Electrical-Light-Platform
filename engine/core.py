@@ -52,8 +52,23 @@ def table_row_sig(tr):
 def table_has_picture(tbl):
     return bool(tbl.findall('.//' + qn('w:drawing')) or tbl.findall('.//' + qn('w:pict')))
 
+def _row_has_gridspan(tr):
+    """该行是否存在 w:gridSpan>1（跨列/整行合并）。"""
+    for tc in tr.findall(qn('w:tc')):
+        tcPr = tc.find(qn('w:tcPr'))
+        if tcPr is None:
+            continue
+        gs = tcPr.find(qn('w:gridSpan'))
+        if gs is not None:
+            try:
+                if int(gs.get(qn('w:val')) or 1) > 1:
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
+
 def table_data_state(tbl):
-    """返回 (有数据行数, 数据行总数)。整行同文的合并说明行不计入。"""
+    """返回 (有数据行数, 数据行总数)。仅整行同文且跨列合并/全列填同文的格式说明行不计入。"""
     trs = tbl.findall(qn('w:tr'))
     if len(trs) < 2:
         return 0, 0
@@ -61,9 +76,13 @@ def table_data_state(tbl):
     for tr in trs[1:]:
         cells = table_cell_texts(tr)
         nonempty = [c for c in cells if c]
-        # 合并备注/汇总/编制说明行：只有一个不同文本，不是数据行
-        if nonempty and len(set(nonempty)) == 1:
-            continue
+        if nonempty:
+            same = len(set(nonempty)) == 1
+            # 合并备注/汇总/编制说明行：跨列合并且仅一个文本，或列数>1 且整行所有格同文
+            if _row_has_gridspan(tr) and same:
+                continue
+            if len(cells) > 1 and len(nonempty) == len(cells) and same:
+                continue
         total += 1
         if nonempty:
             filled += 1

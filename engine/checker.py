@@ -61,10 +61,6 @@ def scan_placeholders(doc):
                 if t and PLACEHOLDER_RE.search(t): hits.append('[表格]'+t[:50])
     return hits
 
-def child_titles(flat, chap):
-    n=next((x for x in flat if x['title']==chap),None)
-    return [c['title'] for c in n['children']] if n else []
-
 def check(template_path, output_path, out_md, out_json, preserved=None, overrides=None, notes=None, covered_chapters=None):
     preserved=set(preserved or [])
     covered_chapters=set(covered_chapters or [])
@@ -96,13 +92,52 @@ def check(template_path, output_path, out_md, out_json, preserved=None, override
             if hashlib.md5(t.encode()).hexdigest() not in out_hashes:
                 missing_preserve.append(t[:50])
     placeholders=scan_placeholders(od)
-    # 名单差异：模板与输出同章直接子块数量相同但标题不同(输出含模板+模块)
+    # 名单差异：遍历成稿全树节点，按规范化标题与模板同名节点配对
+    #（同名多个时优先相同路径/最长公共路径后缀），对比直接子块标题，
+    # 识别输出新增或被替换成不同标题的子块（extra 按成稿顺序）。
+    tpl_by_key={}
+    for n in tf:
+        tpl_by_key.setdefault(normalize_title(n['title']), []).append(n)
+    def _pick_tpl_match(onode):
+        cands=tpl_by_key.get(normalize_title(onode['title']), [])
+        if not cands:
+            return None
+        if len(cands)==1:
+            return cands[0]
+        opath=[normalize_title(p) for p in onode['path']]
+        def _score(tc):
+            tpath=[normalize_title(p) for p in tc['path']]
+            if tpath==opath:
+                return 10**9
+            suf=0
+            for a,b in zip(reversed(opath), reversed(tpath)):
+                if a!=b:
+                    break
+                suf+=1
+            return suf
+        return max(cands, key=_score)
     roster=[]
-    for n in orr['children']:
-        tt=child_titles(tf,n['title']); ot=child_titles(of,n['title'])
-        if tt and ot and len(ot)>len(tt):
-            extra=[x for x in ot if x not in tt]
-            if extra: roster.append({'chapter':n['title'],'template_children':len(tt),'output_children':len(ot),'extra':extra[:8]})
+    seen=set()
+    def _walk_containers(nodes):
+        for n in nodes:
+            if n['children']:
+                if id(n) not in seen:
+                    seen.add(id(n))
+                    tm=_pick_tpl_match(n)
+                    if tm is not None:
+                        tt=[c['title'] for c in tm['children']]
+                        ot=[c['title'] for c in n['children']]
+                        tset={normalize_title(x) for x in tt}
+                        extra=[x for x in ot if normalize_title(x) not in tset]
+                        if extra:
+                            roster.append({
+                                'chapter': n['title'],
+                                'template_children': len(tt),
+                                'output_children': len(ot),
+                                'extra': extra[:8],
+                            })
+                _walk_containers(n['children'])
+    _walk_containers(orr['children'])
     num_issues=heading_num_problems(of)
     imgs=len(od.element.body.findall('.//'+W('w:drawing')))
     passed = len(ob) == 0 and not placeholders and not missing_preserve
@@ -120,7 +155,8 @@ def check(template_path, output_path, out_md, out_json, preserved=None, override
         '状态': status,
         '通过': passed,
     }
-    json.dump(result,open(out_json,'w',encoding='utf-8'),ensure_ascii=False,indent=2)
+    with open(out_json,'w',encoding='utf-8') as f:
+        json.dump(result,f,ensure_ascii=False,indent=2)
     L=[]
     L.append('# 成稿整体检查报告\n')
     s=result['summary']
@@ -149,7 +185,8 @@ def check(template_path, output_path, out_md, out_json, preserved=None, override
         L.append('\n## 8. 格式提醒\n- 请在 WPS 中“更新目录域”，核对目录页码。\n- 大尺寸图片可能跨页导致“标题孤页”，请逐章核对跨页图片/表格。\n')
     else:
         L.append('\n## 6. 格式提醒\n- 请在 WPS 中“更新目录域”，核对目录页码。\n- 大尺寸图片可能跨页导致“标题孤页”，请逐章核对跨页图片/表格。\n')
-    open(out_md,'w',encoding='utf-8').write('\n'.join(L))
+    with open(out_md,'w',encoding='utf-8') as f:
+        f.write('\n'.join(L))
     return result
 
 if __name__=='__main__':

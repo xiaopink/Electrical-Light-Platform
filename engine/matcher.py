@@ -43,8 +43,8 @@ def detect_blank_leaves(doc):
     _, flat = build_section_tree(walk_elements(doc))
     result=[]
     for node in flat:
-        if node['path'] and (node['path'][0].startswith(SHELL_H1) or is_shell_title(node['title'])):
-            continue  # 结构性外壳
+        if is_shell_title(node['title']):
+            continue  # 仅跳过外壳节点本身，外壳下的子孙章节继续识别
         if node['children']:
             # 是容器：容器本身不直接填；若整个容器(子树)全空则算"章节空"
             continue
@@ -71,6 +71,8 @@ def detect_blank_leaves(doc):
 
 def match_modules(blank_leaves, manifest, min_ratio=0.82):
     """给每个空白位匹配模块；返回 (matched_list, unmatched_list)"""
+    if not manifest:
+        return [], list(blank_leaves)
     matched=[]; unmatched=[]
     for bl in blank_leaves:
         # 直接匹配标题

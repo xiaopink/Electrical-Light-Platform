@@ -80,7 +80,11 @@ class Filler3:
             pass
         import json as _json
         rule_path=os.path.join(os.path.dirname(__file__),'..','config','rules.json')
-        self.rules=_json.load(open(rule_path,encoding='utf-8')) if os.path.exists(rule_path) else {}
+        if os.path.exists(rule_path):
+            with open(rule_path,encoding='utf-8') as f:
+                self.rules=_json.load(f)
+        else:
+            self.rules={}
         norm_set=lambda key: {normalize_title(x) for x in self.rules.get(key,[])}
         self.block_sync=norm_set('block_sync')
         self.preserve=norm_set('preserve')
@@ -277,16 +281,44 @@ class Filler3:
             pPr=el.find(W('w:pPr'))
             if pPr is None:
                 continue
+            # 1) 优先按 Heading 样式取层级；没有（或样式未在模板 styles.xml 注册）时退化为 w:outlineLvl。
+            oldlvl=None; has_heading_style=False; ps=None
             ps=pPr.find(W('w:pStyle'))
-            if ps is None:
-                continue
-            oldlvl=self._style_heading_level.get(ps.get(W('w:val')))
+            if ps is not None:
+                lvl=self._style_heading_level.get(ps.get(W('w:val')))
+                if lvl:
+                    oldlvl=lvl; has_heading_style=True
+            if not oldlvl:
+                ol=pPr.find(W('w:outlineLvl'))
+                if ol is not None:
+                    try:
+                        v=int(ol.get(W('w:val')))
+                    except (TypeError, ValueError):
+                        v=None
+                    if v is not None and 0 <= v <= 8:
+                        oldlvl=v+1  # outlineLvl 是 0 基，heading_level() 返回 +1
             if not oldlvl:
                 continue
             newlvl=max(1, min(9, oldlvl + self._heading_shift))
             newid=self._heading_style_ids.get(newlvl)
-            if newid:
-                ps.set(W('w:val'), newid)
+            if has_heading_style:
+                if newid:
+                    ps.set(W('w:val'), newid)
+                else:
+                    # 目标 Heading 级别在模板 styles.xml 中不存在：不能静默保留原高级别样式（会让子标题越级逃出父章节），
+                    # 兜底移除 pStyle，改由 w:outlineLvl 表达新层级。
+                    pPr.remove(ps)
+            # 2) 同步 w:outlineLvl（0 基，限制 0..8），使 heading_level() 能识别平移后的新层级；
+            #    与 Heading 样式同时存在时也保持一致。
+            ol=pPr.find(W('w:outlineLvl'))
+            if ol is None:
+                ol=etree.Element(W('w:outlineLvl'))
+                rpr=pPr.find(W('w:rPr'))
+                if rpr is not None:
+                    rpr.addprevious(ol)
+                else:
+                    pPr.append(ol)
+            ol.set(W('w:val'), str(newlvl-1))
         return elements
 
     def _fill_node_content(self, mod_path, tn, mn, tag, comment_text=None):

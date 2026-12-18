@@ -39,6 +39,8 @@ export default function FillView({ source = '' }) {
   const lastRunning = useRef(null)
   const modulesRef = useRef([])
   const selectedModulesRef = useRef([])
+  const previewSeq = useRef(0)
+  const previewKey = useRef('')
 
   const fetchHistory = () => fetch(`${API}/fill/history`).then(r => r.json()).catch(() => [])
   const downloadUrl = (id, kind) => `${API}/fill/${id}/download?kind=${kind}`
@@ -59,6 +61,7 @@ export default function FillView({ source = '' }) {
   const runPreview = async () => {
     if (!selected.length) { setMsg('请先扫描并选择模板'); return }
     if (!selectedModules.length) { setMsg('请至少勾选一个填充模块'); return }
+    const seq = ++previewSeq.current
     setPreviewBusy(true); setMsg('')
     try {
       const r = await fetch(`${API}/fill/preview`, {
@@ -68,9 +71,9 @@ export default function FillView({ source = '' }) {
       })
       const data = await r.json()
       if (!r.ok) throw new Error(data.detail || String(r.status))
-      setPreview(data)
+      if (previewSeq.current === seq) setPreview(data)
     } catch (e) {
-      setMsg('匹配预览失败：' + e.message)
+      if (previewSeq.current === seq) setMsg('匹配预览失败：' + e.message)
     } finally {
       setPreviewBusy(false)
     }
@@ -150,6 +153,16 @@ export default function FillView({ source = '' }) {
       document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [source])
+
+  // 来源、已选模板或已选模块变化时，使旧预演结果失效并清空，避免展示过期内容
+  useEffect(() => {
+    const key = `${source}\u0001${[...(selected || [])].sort().join('\u0001')}\u0001${[...(selectedModules || [])].sort().join('\u0001')}`
+    if (previewKey.current && previewKey.current !== key) {
+      previewSeq.current += 1
+      setPreview(null)
+    }
+    previewKey.current = key
+  }, [source, selected, selectedModules])
 
   const scan = async d => {
     const params = new URLSearchParams()
@@ -426,6 +439,14 @@ export default function FillView({ source = '' }) {
                   </div>
                 ))}
               </div>
+              {Array.isArray(item.unmatched_blank) && item.unmatched_blank.length > 0 && (
+                <div className="preview-unmatched template-unmatched">
+                  <b>未命中章节模块的空白（{item.unmatched_blank.length}）：</b>
+                  <ul className="preview-blank-list">
+                    {item.unmatched_blank.map(p => <li key={p}>{p}</li>)}
+                  </ul>
+                </div>
+              )}
             </details>
           ))}
         </div>

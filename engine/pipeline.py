@@ -9,7 +9,10 @@ from .checker import check
 
 def _load_rules():
     rp=os.path.join(os.path.dirname(__file__),'..','config','rules.json')
-    return json.load(open(rp,encoding='utf-8')) if os.path.exists(rp) else {}
+    if not os.path.exists(rp):
+        return {}
+    with open(rp,encoding='utf-8') as f:
+        return json.load(f)
 
 def _chapter_aware_matches(blanks, matched, unmatched, root, manifest, preserve_keys):
     """空白叶标题未直接命中、但所属章节已命中的，交给章内递归同步处理，不算未匹配。"""
