@@ -1,4 +1,4 @@
-"""FastAPI 入口：模块库管理、团队认证与权限控制（v0.12.0）。"""
+"""FastAPI 入口：模块库管理、团队认证与权限控制（v0.12.1）。"""
 import difflib
 import os
 import pathlib
@@ -24,7 +24,7 @@ import app.module_ops as module_ops
 import app.sources as sources_cfg
 from engine.module_catalog import load_module_manifest as load_module_catalog
 
-app = FastAPI(title="电网标书模块库管理", version="0.12.0")
+app = FastAPI(title="电网标书模块库管理", version="0.12.1")
 
 # 前端 dev server (Vite :5173) 跨域访问 API (:8010)
 app.add_middleware(
