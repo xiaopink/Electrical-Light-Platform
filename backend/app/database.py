@@ -75,6 +75,39 @@ def get_conn():
         pass
     return conn
 
+def _repair_versions_fk(conn):
+    """自愈历史 v0.8.0 迁移遗留的 versions 外键指向 modules_legacy 的缺陷。"""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='versions'").fetchone()
+    if not row or 'modules_legacy' not in (row[0] or ''):
+        return
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("""
+            CREATE TABLE versions_fixed (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                module_id INTEGER NOT NULL REFERENCES modules(id),
+                version TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                keeper TEXT DEFAULT '',
+                log TEXT DEFAULT '',
+                file TEXT DEFAULT ''
+            )
+        """)
+        conn.execute("""
+            INSERT INTO versions_fixed(id, module_id, version, updated_at, keeper, log, file)
+            SELECT id, module_id, version, updated_at, keeper, log, file FROM versions
+        """)
+        conn.execute("DROP TABLE versions")
+        conn.execute("ALTER TABLE versions_fixed RENAME TO versions")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
 def init_db():
     conn = get_conn()
     cols = {row[1] for row in conn.execute('PRAGMA table_info(modules)').fetchall()}
@@ -82,27 +115,33 @@ def init_db():
         conn.executescript(SCHEMA_MODULES)
     elif 'source' not in cols:
         # 迁移旧库：modules 增加 source 维度，(source, name) 唯一；沿用原 id 保证版本/日志外键不丢
+        conn.commit()
         conn.execute("PRAGMA foreign_keys=OFF")
-        conn.execute('ALTER TABLE modules RENAME TO modules_legacy')
-        conn.executescript(SCHEMA_MODULES)
-        legacy_cols = {row[1] for row in conn.execute('PRAGMA table_info(modules_legacy)').fetchall()}
-        common = ['name', 'category', 'file', 'size_kb', 'words', 'images', 'tables',
-                  'keeper', 'updated_at', 'summary']
-        if 'sort_order' in legacy_cols:
-            common.append('sort_order')
-        common_list = ', '.join(common)
-        base = ['id'] + common
-        match_title_expr = 'match_title' if 'match_title' in legacy_cols else "''"
-        active_version_expr = 'active_version' if 'active_version' in legacy_cols else "'v1'"
-        conn.execute(f"INSERT INTO modules({', '.join(base)}, source, match_title, active_version, created_at) "
-                     f"SELECT {', '.join(base)}, 'local', "
-                     f"{match_title_expr}, {active_version_expr}, created_at "
-                     f"FROM modules_legacy")
-        conn.execute('DROP TABLE modules_legacy')
-        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA legacy_alter_table=ON")
+        try:
+            conn.execute('ALTER TABLE modules RENAME TO modules_legacy')
+            conn.executescript(SCHEMA_MODULES)
+            legacy_cols = {row[1] for row in conn.execute('PRAGMA table_info(modules_legacy)').fetchall()}
+            common = ['name', 'category', 'file', 'size_kb', 'words', 'images', 'tables',
+                      'keeper', 'updated_at', 'summary']
+            if 'sort_order' in legacy_cols:
+                common.append('sort_order')
+            base = ['id'] + common
+            match_title_expr = 'match_title' if 'match_title' in legacy_cols else "''"
+            active_version_expr = 'active_version' if 'active_version' in legacy_cols else "'v1'"
+            conn.execute(f"INSERT INTO modules({', '.join(base)}, source, match_title, active_version, created_at) "
+                         f"SELECT {', '.join(base)}, 'local', "
+                         f"{match_title_expr}, {active_version_expr}, created_at "
+                         f"FROM modules_legacy")
+            conn.execute('DROP TABLE modules_legacy')
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA legacy_alter_table=OFF")
+            conn.execute("PRAGMA foreign_keys=ON")
     else:
         conn.executescript(SCHEMA_MODULES)
     conn.executescript(SCHEMA_OTHER)
+    _repair_versions_fk(conn)
     cols = {row[1] for row in conn.execute('PRAGMA table_info(modules)').fetchall()}
     if 'match_title' not in cols:
         conn.execute("ALTER TABLE modules ADD COLUMN match_title TEXT DEFAULT ''")

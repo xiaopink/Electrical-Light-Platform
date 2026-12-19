@@ -463,6 +463,49 @@ class AuthRbacTests(unittest.TestCase):
         # 超管可以删除历史无归属任务
         self.assertEqual(admin_c.delete('/api/fill/job_legacy').status_code, 200)
 
+    def test_repair_legacy_versions_foreign_key(self):
+        import sqlite3
+        # 模拟 v0.8.0 遗留的 versions 外键指向 modules_legacy
+        con = sqlite3.connect(db.DB_PATH)
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute("DROP TABLE versions")
+        con.execute("""
+            CREATE TABLE versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                module_id INTEGER NOT NULL REFERENCES "modules_legacy"(id),
+                version TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                keeper TEXT DEFAULT '',
+                log TEXT DEFAULT '',
+                file TEXT DEFAULT ''
+            )
+        """)
+        mod_id = con.execute("SELECT id FROM modules WHERE name='系统总体方案'").fetchone()[0]
+        con.execute(
+            "INSERT INTO versions(module_id, version, updated_at, keeper, log, file) VALUES (?,?,?,?,?,?)",
+            (mod_id, 'v1', '2026-12-18', '周帅', '历史版本', '系统总体方案.docx'),
+        )
+        con.commit()
+        con.close()
+
+        # init_db 应自动修复外键并完整保留历史版本
+        db.init_db()
+        con = sqlite3.connect(db.DB_PATH)
+        sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='versions'").fetchone()[0]
+        rows = con.execute("SELECT version, keeper FROM versions WHERE module_id=?", (mod_id,)).fetchall()
+        con.close()
+        self.assertNotIn('modules_legacy', sql)
+        self.assertIn('REFERENCES modules(id)', sql)
+        self.assertEqual(rows, [('v1', '周帅')])
+
+        # 修复后新增模块（写入 versions）正常通过
+        admin_c = self._setup_admin_client()
+        add_resp = admin_c.post(
+            '/api/modules?name=视频监视系统&category=业绩&keeper=王晓健&filename=视频监视系统.docx&source=local',
+            content=_make_docx_bytes('视频监视系统', '测试新增'),
+        )
+        self.assertEqual(add_resp.status_code, 200)
+
 
 if __name__ == '__main__':
     unittest.main()
